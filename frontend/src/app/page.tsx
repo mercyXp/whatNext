@@ -2,16 +2,16 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { useEffect, useState } from "react";
-import type { CSSProperties } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { CSSProperties, KeyboardEvent } from "react";
 import { BrandLogo } from "@/components/ui/brand-logo";
 
 const categories = [
-  { number: "01", title: "Careers", text: "Find professional paths that fit how you think, learn, and work.", color: "lavender", icon: "↗" },
-  { number: "02", title: "Education & learning", text: "Explore courses, qualifications, skills, and subjects worth pursuing.", color: "cream", icon: "A+" },
-  { number: "03", title: "Entrepreneurship", text: "Turn a problem, interest, or idea into a business worth testing.", color: "purple", icon: "◎" },
-  { number: "04", title: "Freelancing & side hustles", text: "Build independent income and useful skills one experiment at a time.", color: "white", icon: "✦" },
-  { number: "05", title: "Reinvention", text: "Explore a new direction without assuming you must begin from zero.", color: "soft", icon: "→" },
+  { number: "01", title: "Careers", text: "Find professional paths that fit how you think, learn, and work.", color: "lavender", icon: "↗", image: "/Careers.jpg", alt: "A young professional considering career possibilities" },
+  { number: "02", title: "Education & learning", text: "Explore courses, qualifications, skills, and subjects worth pursuing.", color: "cream", icon: "A+", image: "/Education.jpg", alt: "A young adult thoughtfully learning" },
+  { number: "03", title: "Entrepreneurship", text: "Turn a problem, interest, or idea into a business worth testing.", color: "purple", icon: "◎", image: "/Entrepreneurship.jpg", alt: "An entrepreneur considering a new business" },
+  { number: "04", title: "Freelancing & side hustles", text: "Build independent income and useful skills one experiment at a time.", color: "white", icon: "✦", image: "/Freelancing.jpg", alt: "An independent freelancer working on their own direction" },
+  { number: "05", title: "Reinvention", text: "Explore a new direction without assuming you must begin from zero.", color: "soft", icon: "→", image: "/Reinvention.jpg", alt: "A person embracing a new chapter" },
 ];
 
 const scenarios = [
@@ -22,11 +22,20 @@ const scenarios = [
   { text: "You have experience, and are considering your next chapter.", icon: "rocket", tone: "lime" },
 ];
 
-const steps = [
-  ["01", "Discover yourself", "Talk about your background, interests, strengths, motivations, and circumstances."],
-  ["02", "Explore possibilities", "Discover directions that could fit your life rather than a generic success story."],
-  ["03", "Evaluate your options", "Compare trade-offs, barriers, costs, and assumptions with an open mind."],
-  ["04", "Take your next step", "Create achievable experiments and practical milestones you can begin now."],
+const scenarioIcons = [
+  "/icons/Grad_cap.jpg",
+  "/icons/briefcase.jpg",
+  "/icons/lightBulb.jpg",
+  "/icons/rocket.jpg",
+  "/icons/Door.png",
+] as const;
+
+const journeyStages = [
+  { number: "01", title: "Discover", description: "Understand yourself more deeply: your interests, strengths, values, motivations and where you are right now." },
+  { number: "02", title: "Explore", description: "Discover possibilities across careers, education, entrepreneurship, freelancing and new directions." },
+  { number: "03", title: "Evaluate", description: "Compare your options, examine the trade-offs and challenge assumptions before committing." },
+  { number: "04", title: "Decide", description: "Find a direction that makes sense for your ambitions, circumstances and the life you want to build." },
+  { number: "05", title: "Act", description: "Turn your direction into practical next steps, achievable goals and a plan you can start working on." },
 ];
 
 const opportunities = [
@@ -43,10 +52,139 @@ function Arrow({ className = "" }: { className?: string }) {
   );
 }
 
+function HowItWorksJourney() {
+  const [activeStage, setActiveStage] = useState(0);
+  const [isPaused, setIsPaused] = useState(false);
+  const resumeTimerRef = useRef<number | null>(null);
+  const stageButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  function clearResumeTimer() {
+    if (resumeTimerRef.current !== null) {
+      window.clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = null;
+    }
+  }
+
+  function pauseAtStage(index?: number) {
+    clearResumeTimer();
+    setIsPaused(true);
+    if (index !== undefined) setActiveStage(index);
+  }
+
+  function resumeAfterDelay(delay = 3500) {
+    clearResumeTimer();
+    resumeTimerRef.current = window.setTimeout(() => {
+      setIsPaused(false);
+      resumeTimerRef.current = null;
+    }, delay);
+  }
+
+  useEffect(() => {
+    if (isPaused) return;
+    const timer = window.setTimeout(() => {
+      setActiveStage((current) => (current + 1) % journeyStages.length);
+    }, 6500);
+    return () => window.clearTimeout(timer);
+  }, [activeStage, isPaused]);
+
+  useEffect(() => () => {
+    if (resumeTimerRef.current !== null) window.clearTimeout(resumeTimerRef.current);
+  }, []);
+
+  function handleStageKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      nextIndex = (index + 1) % journeyStages.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      nextIndex = (index - 1 + journeyStages.length) % journeyStages.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = journeyStages.length - 1;
+    }
+    if (nextIndex !== undefined) {
+      event.preventDefault();
+      stageButtonRefs.current[nextIndex]?.focus();
+    }
+  }
+
+  return (
+    <section id="how" className="how-journey-section px-5 py-20 sm:py-24 lg:py-32">
+      <div className="mx-auto max-w-[1240px] lg:px-8">
+        <div className="text-center">
+          <p className="journey-eyebrow">How it works</p>
+          <h2 className="display journey-heading">
+            One journey. <span>Five steps.</span>
+          </h2>
+        </div>
+
+        <div
+          className="journey-orbit"
+          role="group"
+          aria-label="Explore the five stages of your discovery journey"
+          onPointerEnter={() => pauseAtStage()}
+          onPointerLeave={() => resumeAfterDelay()}
+        >
+          <svg className="journey-orbit-svg journey-orbit-desktop" viewBox="0 0 1000 380" preserveAspectRatio="none" aria-hidden="true">
+            <ellipse cx="500" cy="190" rx="385" ry="118" className="journey-orbit-track" />
+            <circle r="6" className="journey-orbit-traveler">
+              <animateMotion
+                dur="28s"
+                repeatCount="indefinite"
+                path="M 885 190 A 385 118 0 1 1 115 190 A 385 118 0 1 1 885 190"
+              />
+            </circle>
+          </svg>
+          <svg className="journey-orbit-svg journey-orbit-mobile" viewBox="0 0 360 560" preserveAspectRatio="none" aria-hidden="true">
+            <ellipse cx="180" cy="280" rx="100" ry="228" className="journey-orbit-track" />
+            <circle r="5" className="journey-orbit-traveler">
+              <animateMotion
+                dur="28s"
+                repeatCount="indefinite"
+                path="M 180 52 A 100 228 0 1 1 180 508 A 100 228 0 1 1 180 52"
+              />
+            </circle>
+          </svg>
+
+          {journeyStages.map((stage, index) => (
+            <button
+              key={stage.number}
+              ref={(element) => { stageButtonRefs.current[index] = element; }}
+              type="button"
+              className={`journey-node ${activeStage === index ? "journey-node-active" : ""} journey-node-${index + 1}`}
+              aria-label={`${stage.number} ${stage.title}. ${stage.description}`}
+              aria-pressed={activeStage === index}
+              onPointerEnter={() => pauseAtStage(index)}
+              onFocus={() => pauseAtStage(index)}
+              onBlur={() => resumeAfterDelay()}
+              onClick={() => {
+                pauseAtStage(index);
+                resumeAfterDelay(6500);
+              }}
+              onKeyDown={(event) => handleStageKeyDown(event, index)}
+            >
+              <span className="journey-node-number">{stage.number}</span>
+              <span className="journey-node-label">{stage.title}</span>
+            </button>
+          ))}
+        </div>
+
+        <div className="journey-description-frame" aria-live="polite" aria-atomic="true">
+          <div key={journeyStages[activeStage].number} className="journey-description">
+            <span className="journey-description-number">{journeyStages[activeStage].number}</span>
+            <p>{journeyStages[activeStage].description}</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export default function Home() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [demoChoice, setDemoChoice] = useState<"creative" | "accounting" | null>(null);
   const [activeScenario, setActiveScenario] = useState(0);
+  const [selectedScenario, setSelectedScenario] = useState(0);
   const [sceneOffset, setSceneOffset] = useState({ x: 0, y: 0 });
 
   useEffect(() => {
@@ -180,42 +318,50 @@ export default function Home() {
                 />
 
                 <div className={`floating-object object-graduation ${activeScenario === 0 ? "object-active" : ""}`} style={{ transform: `translate3d(${sceneOffset.x * 1.2}px, ${sceneOffset.y * 1.2}px, 0)` }}>
-                  <span aria-hidden="true">🎓</span>
+                  <Image src={scenarioIcons[0]} alt="" width={54} height={54} className="human-question-icon-image" />
                 </div>
                 <div className={`floating-object object-briefcase ${activeScenario === 1 ? "object-active" : ""}`} style={{ transform: `translate3d(${sceneOffset.x * 0.8}px, ${sceneOffset.y * 0.8}px, 0)` }}>
-                  <span aria-hidden="true">▣</span>
+                  <Image src={scenarioIcons[1]} alt="" width={48} height={48} className="human-question-icon-image" />
                 </div>
                 <div className={`floating-object object-lightbulb ${activeScenario === 2 ? "object-active" : ""}`} style={{ transform: `translate3d(${sceneOffset.x * 1.4}px, ${sceneOffset.y * 1.4}px, 0)` }}>
-                  <span aria-hidden="true">●</span>
+                  <Image src={scenarioIcons[2]} alt="" width={54} height={54} className="human-question-icon-image" />
                 </div>
                 <div className={`floating-object object-growth ${activeScenario === 3 ? "object-active" : ""}`} style={{ transform: `translate3d(${sceneOffset.x * 0.6}px, ${sceneOffset.y * 0.6}px, 0)` }}>
-                  <span aria-hidden="true">♥</span>
+                  <Image src={scenarioIcons[3]} alt="" width={54} height={54} className="human-question-icon-image" />
                 </div>
-                <div className={`floating-object object-rocket ${activeScenario === 4 ? "object-active" : ""}`} style={{ transform: `translate3d(${sceneOffset.x * 1.1}px, ${sceneOffset.y * 1.1}px, 0)` }}>
-                  <span aria-hidden="true">↑</span>
+                <div className={`floating-object object-door ${activeScenario === 4 ? "object-active" : ""}`} style={{ transform: `translate3d(${sceneOffset.x * 1.1}px, ${sceneOffset.y * 1.1}px, 0)` }}>
+                  <Image src={scenarioIcons[4]} alt="" width={46} height={46} className="human-question-icon-image" />
                 </div>
               </div>
             </div>
 
-            <div className="situation-list" role="list" aria-label="Starting points for reflection">
+            <div className="situation-list" role="group" aria-label="Starting points for reflection">
               {scenarios.map((scenario, index) => (
                 <button
                   type="button"
-                  role="listitem"
                   key={scenario.text}
-                  className={`situation-card situation-${scenario.tone} ${activeScenario === index ? "situation-active" : ""}`}
+                  className={`situation-card situation-${scenario.tone} ${selectedScenario === index ? "situation-active" : ""}`}
+                  aria-pressed={selectedScenario === index}
                   onMouseEnter={() => setActiveScenario(index)}
-                  onFocus={() => setActiveScenario(index)}
-                  onClick={() => setActiveScenario(index)}
+                  onFocus={() => {
+                    setActiveScenario(index);
+                    setSelectedScenario(index);
+                  }}
+                  onClick={() => {
+                    setActiveScenario(index);
+                    setSelectedScenario(index);
+                  }}
                   style={{ "--card-index": index } as CSSProperties}
                 >
                   <span className="situation-number">{String(index + 1).padStart(2, "0")}</span>
-                  <span className="situation-icon" aria-hidden="true">
-                    {index === 0 && "🎓"}
-                    {index === 1 && "▣"}
-                    {index === 2 && "●"}
-                    {index === 3 && "♥"}
-                    {index === 4 && "↑"}
+                  <span className="situation-icon">
+                    <Image
+                      src={scenarioIcons[index]}
+                      alt=""
+                      width={46}
+                      height={46}
+                      className="human-question-icon-image"
+                    />
                   </span>
                   <span className="situation-copy">{scenario.text}</span>
                   <span className="situation-arrow" aria-hidden="true">↗</span>
@@ -252,7 +398,16 @@ export default function Home() {
                   <span className="text-xs font-extrabold opacity-60">{category.number}</span>
                   <span className="grid h-12 w-12 place-items-center rounded-full border border-current/20 text-xl">{category.icon}</span>
                 </div>
-                <div>
+                <div className="category-image">
+                  <Image
+                    src={category.image}
+                    alt={category.alt}
+                    fill
+                    sizes="(max-width: 639px) 120px, 132px"
+                    className="object-cover"
+                  />
+                </div>
+                <div className="category-copy">
                   <h3 className="text-[24px] font-extrabold tracking-tight">{category.title}</h3>
                   <p className="mt-3 max-w-[320px] leading-6 opacity-75">{category.text}</p>
                 </div>
@@ -307,22 +462,7 @@ export default function Home() {
         </div>
       </section>
 
-      <section id="how" className="bg-white px-5 py-24 lg:py-32">
-        <div className="mx-auto max-w-[1240px] lg:px-8">
-          <p className="section-kicker">How it works</p>
-          <h2 className="display mt-5 max-w-[720px] text-[44px] leading-[1.03] lg:text-[62px]">From uncertainty to an informed next move.</h2>
-          <div className="relative mt-14 grid gap-5 md:grid-cols-2 lg:grid-cols-4">
-            <div className="journey-line" aria-hidden="true" />
-            {steps.map(([number, title, text]) => (
-              <article key={number} className="relative pt-12">
-                <span className="journey-number">{number}</span>
-                <h3 className="mt-5 text-xl font-extrabold">{title}</h3>
-                <p className="mt-3 leading-7 text-[#625A68]">{text}</p>
-              </article>
-            ))}
-          </div>
-        </div>
-      </section>
+      <HowItWorksJourney />
 
       <section className="px-5 py-24 lg:py-32">
         <div className="mx-auto grid max-w-[1240px] items-center gap-14 lg:grid-cols-[1.12fr_.88fr] lg:px-8">

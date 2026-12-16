@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import os
 from secrets import token_urlsafe
 from uuid import uuid4
 
@@ -45,9 +46,41 @@ class TranscriptionResponse(BaseModel):
     text: str
 
 
+class RealtimeScribeTokenResponse(BaseModel):
+    token: str
+
+
 @app.get("/api/v1/health")
 def health():
     return {"status": "ok"}
+
+
+@app.post("/api/v1/speech/realtime-token", response_model=RealtimeScribeTokenResponse)
+async def create_realtime_scribe_token():
+    api_key = os.getenv("ELEVENLABS_API_KEY")
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="ElevenLabs live transcription is not configured.",
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.post(
+                "https://api.elevenlabs.io/v1/single-use-token/realtime_scribe",
+                headers={"xi-api-key": api_key},
+            )
+        response.raise_for_status()
+        token = response.json().get("token")
+        if not isinstance(token, str) or not token:
+            raise ValueError("ElevenLabs returned no realtime transcription token")
+    except (httpx.HTTPError, ValueError) as error:
+        raise HTTPException(
+            status_code=502,
+            detail="We couldn't start live transcription. Please try again.",
+        ) from error
+
+    return RealtimeScribeTokenResponse(token=token)
 
 
 @app.post("/api/v1/speech/transcribe", response_model=TranscriptionResponse)

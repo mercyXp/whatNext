@@ -2,6 +2,7 @@
 
 import { FormEvent, useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
+import { CommitStrategy, useScribe } from "@elevenlabs/react";
 import { BrandLogo } from "@/components/ui/brand-logo";
 
 type Message = {
@@ -56,7 +57,43 @@ export default function DiscoverPage() {
   const cancelRecordingRef = useRef(false);
   const transcriptionAbortRef = useRef<AbortController | null>(null);
   const previousDraftRef = useRef("");
+  const liveCommittedTextRef = useRef("");
+  const livePartialTextRef = useRef("");
   const bottomRef = useRef<HTMLDivElement>(null);
+
+  const scribe = useScribe({
+    modelId: "scribe_v3_live",
+    commitStrategy: CommitStrategy.VAD,
+    vadSilenceThresholdSecs: 1.5,
+    vadThreshold: 0.4,
+    minSpeechDurationMs: 100,
+    minSilenceDurationMs: 100,
+    onPartialTranscript: ({ text }) => {
+      livePartialTextRef.current = text;
+      setWaveLevel((current) => Math.max(current, 0.45));
+      setDraft([previousDraftRef.current, liveCommittedTextRef.current, text]
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .join(" "));
+    },
+    onCommittedTranscript: ({ text }) => {
+      liveCommittedTextRef.current = [liveCommittedTextRef.current, text]
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .join(" ");
+      livePartialTextRef.current = "";
+      setWaveLevel(0.12);
+      setDraft([previousDraftRef.current, liveCommittedTextRef.current]
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .join(" "));
+    },
+    onError: (error) => {
+      const message = error instanceof Error ? error.message : "Live transcription stopped unexpectedly.";
+      setVoiceError(message);
+      setRecordingState("failed");
+    },
+  });
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -141,7 +178,7 @@ export default function DiscoverPage() {
     }
   }
 
-  async function startRecording() {
+  async function startBatchRecording() {
     if (busy) return;
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
       setVoiceError("Voice recording isn’t supported by this browser. You can type your response instead.");
@@ -207,13 +244,91 @@ export default function DiscoverPage() {
     }
   }
 
+  async function startRecording() {
+    if (busy) return;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setVoiceError("Voice recording isn’t supported by this browser. You can type your response instead.");
+      setRecordingState("failed");
+      return;
+    }
+
+    previousDraftRef.current = draft;
+    liveCommittedTextRef.current = "";
+    livePartialTextRef.current = "";
+    setVoiceError("");
+    setRecordingSeconds(0);
+    setRecordingState("requesting");
+
+    try {
+      const response = await fetch(`${API_URL}/api/v1/speech/realtime-token`, {
+        method: "POST",
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.detail || "Live transcription is unavailable.");
+      }
+
+      await scribe.connect({
+        token: result.token,
+        modelId: "scribe_v3_live",
+        commitStrategy: CommitStrategy.VAD,
+        vadSilenceThresholdSecs: 1.5,
+        vadThreshold: 0.4,
+        minSpeechDurationMs: 100,
+        minSilenceDurationMs: 100,
+        microphone: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        previousText: draft.trim().slice(-50),
+      });
+      setRecordingState("recording");
+    } catch (error) {
+      if (resultUnconfigured(error)) {
+        await startBatchRecording();
+        return;
+      }
+      setVoiceError(error instanceof Error ? error.message : "We couldn't start live transcription.");
+      setRecordingState("failed");
+    }
+  }
+
+  function resultUnconfigured(error: unknown) {
+    return error instanceof Error && (
+      error.message.includes("not configured") ||
+      error.message.includes("unavailable")
+    );
+  }
+
   function stopRecording() {
+    if (scribe.isConnected) {
+      scribe.commit();
+      scribe.disconnect();
+      const transcript = [previousDraftRef.current, liveCommittedTextRef.current, livePartialTextRef.current]
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .join(" ");
+      setDraft(transcript);
+      setRecordingState(transcript.trim() ? "ready" : "idle");
+      setCanRetryTranscription(false);
+      return;
+    }
     const recorder = recorderRef.current;
     if (recorder?.state === "recording") recorder.stop();
   }
 
   function cancelVoiceInput() {
     cancelRecordingRef.current = true;
+    if (scribe.isConnected || scribe.status === "connecting") {
+      scribe.disconnect();
+      liveCommittedTextRef.current = "";
+      livePartialTextRef.current = "";
+      setDraft(previousDraftRef.current);
+      setVoiceError("");
+      setRecordingState("cancelled");
+      return;
+    }
     if (recordingState === "recording" && recorderRef.current?.state === "recording") {
       recorderRef.current.stop();
       return;
@@ -234,6 +349,9 @@ export default function DiscoverPage() {
   }
 
   function discardRecording() {
+    if (scribe.isConnected) scribe.disconnect();
+    liveCommittedTextRef.current = "";
+    livePartialTextRef.current = "";
     audioBlobRef.current = null;
     setCanRetryTranscription(false);
     setDraft(previousDraftRef.current);
