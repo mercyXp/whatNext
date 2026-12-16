@@ -44,6 +44,15 @@ const opportunities = [
   { title: "Social Enterprise", category: "Entrepreneurship", match: "Purpose and practical impact", fit: "Worth exploring", accent: "#292333" },
 ];
 
+const philosophyMoments = [
+  { heading: "Success is personal.", description: "There is no universal definition of success." },
+  { heading: "Your circumstances aren't your future.", description: "Your current circumstances do not define your future." },
+  { heading: "Difficulty isn't always a sign to quit.", description: "A difficult path is not automatically the wrong path." },
+  { heading: "Reinvention isn't starting over.", description: "Changing direction does not mean starting from zero." },
+  { heading: "You can explore without abandoning everything.", description: "Exploring possibilities does not require abandoning what you already have." },
+  { heading: "Your decisions remain yours.", description: "You should remain in control of your decisions." },
+];
+
 function getActiveScenarioStep(list: HTMLDivElement | null, cards: Array<HTMLButtonElement | null>, viewportHeight: number) {
   if (!list) return 1;
 
@@ -207,6 +216,157 @@ function HowItWorksJourney() {
   );
 }
 
+function PhilosophyStory() {
+  const sectionRef = useRef<HTMLElement>(null);
+  const trackRef = useRef<HTMLDivElement>(null);
+  const momentRefs = useRef<Array<HTMLElement | null>>([]);
+  const [progress, setProgress] = useState(0);
+  const [travelDistance, setTravelDistance] = useState(0);
+  const activeIndex = Math.min(philosophyMoments.length - 1, Math.round(progress * (philosophyMoments.length - 1)));
+
+  useEffect(() => {
+    const section = sectionRef.current;
+    const track = trackRef.current;
+    if (!section || !track) return;
+
+    const horizontalMode = window.matchMedia("(min-width: 768px) and (prefers-reduced-motion: no-preference)");
+    let scrollDistance = 0;
+    let frame = 0;
+
+    const updateProgress = () => {
+      frame = 0;
+      if (horizontalMode.matches) {
+        const sectionTop = section.getBoundingClientRect().top;
+        const nextProgress = Math.max(0, Math.min(1, (76 - sectionTop) / Math.max(1, scrollDistance)));
+        setProgress((current) => Math.abs(current - nextProgress) < 0.001 ? current : nextProgress);
+        return;
+      }
+
+      const readingLine = window.innerHeight * 0.45;
+      let closestDistance = Number.POSITIVE_INFINITY;
+      let currentIndex = 0;
+      momentRefs.current.forEach((moment, index) => {
+        if (!moment) return;
+        const rect = moment.getBoundingClientRect();
+        const distance = Math.abs(rect.top + rect.height / 2 - readingLine);
+        if (distance < closestDistance) {
+          closestDistance = distance;
+          currentIndex = index;
+        }
+      });
+      setProgress(currentIndex / (philosophyMoments.length - 1));
+    };
+
+    const scheduleProgressUpdate = () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(updateProgress);
+    };
+
+    const measure = () => {
+      if (horizontalMode.matches) {
+        const nextTravelDistance = Math.max(0, track.scrollWidth - window.innerWidth);
+        scrollDistance = Math.max(nextTravelDistance, window.innerHeight * philosophyMoments.length);
+        section.style.setProperty("--philosophy-scroll-distance", `${scrollDistance}px`);
+        setTravelDistance((current) => current === nextTravelDistance ? current : nextTravelDistance);
+      } else {
+        scrollDistance = 0;
+        section.style.removeProperty("--philosophy-scroll-distance");
+        setTravelDistance(0);
+      }
+      scheduleProgressUpdate();
+    };
+
+    const resizeObserver = new ResizeObserver(measure);
+    resizeObserver.observe(track);
+    window.addEventListener("scroll", scheduleProgressUpdate, { passive: true });
+    window.addEventListener("resize", measure);
+    horizontalMode.addEventListener("change", measure);
+    measure();
+
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      resizeObserver.disconnect();
+      window.removeEventListener("scroll", scheduleProgressUpdate);
+      window.removeEventListener("resize", measure);
+      horizontalMode.removeEventListener("change", measure);
+      section.style.removeProperty("--philosophy-scroll-distance");
+    };
+  }, []);
+
+  return (
+    <section
+      id="philosophy"
+      ref={sectionRef}
+      className="philosophy-story"
+      aria-labelledby="philosophy-heading"
+    >
+      <div className="philosophy-sticky">
+        <div className="philosophy-atmosphere" aria-hidden="true" />
+        <header className="philosophy-header">
+          <div className="philosophy-intro">
+            <p className="philosophy-eyebrow">Our philosophy</p>
+            <h2 id="philosophy-heading">Your path doesn’t have to look like anyone else’s.</h2>
+          </div>
+          <div className="philosophy-progress">
+            <span className="philosophy-progress-count" aria-live="polite">
+              {String(activeIndex + 1).padStart(2, "0")} <span>/ 06</span>
+            </span>
+            <div
+              className="philosophy-progress-track"
+              role="progressbar"
+              aria-label="Philosophy story progress"
+              aria-valuemin={1}
+              aria-valuemax={philosophyMoments.length}
+              aria-valuenow={activeIndex + 1}
+            >
+              <span style={{ transform: `scaleX(${progress})` }} />
+            </div>
+          </div>
+        </header>
+
+        <div className="philosophy-character">
+          <span className="philosophy-character-glow" aria-hidden="true" />
+          <Image
+            src="/sections/ourPhilosophy.png"
+            alt="A thoughtful young Black man wearing a purple jacket and cream trousers"
+            fill
+            sizes="(max-width: 767px) 160px, (max-width: 1023px) 280px, 420px"
+            className="philosophy-character-image"
+          />
+        </div>
+
+        <div className="philosophy-track-window">
+          <div
+            ref={trackRef}
+            className="philosophy-track"
+            style={{ transform: `translate3d(-${travelDistance * progress}px, 0, 0)` }}
+          >
+            {philosophyMoments.map((moment, index) => (
+              <article
+                key={moment.heading}
+                ref={(element) => { momentRefs.current[index] = element; }}
+                className={`philosophy-moment ${activeIndex === index ? "philosophy-moment-active" : ""}`}
+                aria-current={activeIndex === index ? "step" : undefined}
+              >
+                <div className="philosophy-moment-meta">
+                  <span>{String(index + 1).padStart(2, "0")}</span>
+                  <i aria-hidden="true" />
+                </div>
+                <h3>{moment.heading}</h3>
+                <p>{moment.description}</p>
+              </article>
+            ))}
+          </div>
+        </div>
+
+        <p className="philosophy-scroll-hint" aria-hidden="true">
+          Scroll to explore <span>↓</span>
+        </p>
+      </div>
+    </section>
+  );
+}
+
 export default function Home() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [demoChoice, setDemoChoice] = useState<"creative" | "accounting" | null>(null);
@@ -303,10 +463,10 @@ export default function Home() {
   const progressHeight = Math.max(0, Math.min(100, ((dotPositions[activeIndex] ?? progressStart) - progressStart) / progressRange * 100));
 
   return (
-    <main className="overflow-hidden bg-[#F7F3EC] text-[#292333]">
+    <main className="overflow-x-clip bg-[#F7F3EC] text-[#292333]">
       <header className="fixed inset-x-0 top-0 z-50 border-b border-transparent bg-[#F7F3EC]/95 backdrop-blur-md">
         <nav className="mx-auto flex h-[76px] max-w-[1240px] items-center justify-between px-5 lg:px-8" aria-label="Primary navigation">
-          <BrandLogo />
+          <BrandLogo header />
           <div className="hidden items-center gap-8 text-sm font-bold md:flex">
             <a className="nav-link" href="#how">How it works</a>
             <a className="nav-link" href="#possibilities">Explore possibilities</a>
@@ -650,28 +810,7 @@ export default function Home() {
         </div>
       </section>
 
-      <section id="philosophy" className="relative px-5 py-28 text-white lg:py-36">
-        <div className="absolute inset-0 bg-[#292333]" />
-        <div className="relative mx-auto max-w-[1240px] lg:px-8">
-          <p className="text-xs font-extrabold uppercase tracking-[0.2em] text-[#E9DFF7]">Our philosophy</p>
-          <h2 className="display mt-6 max-w-[930px] text-[48px] leading-[1.02] lg:text-[72px]">Your path doesn’t have to look like anyone else’s.</h2>
-          <div className="mt-14 grid gap-x-12 gap-y-8 md:grid-cols-2">
-            {[
-              "There is no universal definition of success.",
-              "Your current circumstances do not define your future.",
-              "A difficult path is not automatically the wrong path.",
-              "Changing direction does not mean starting from zero.",
-              "Exploring possibilities does not require abandoning what you already have.",
-              "You should remain in control of your decisions.",
-            ].map((principle) => (
-              <p key={principle} className="flex gap-4 border-t border-white/20 pt-5 leading-7 text-[#E9E3F0]">
-                <span className="mt-2 h-2 w-2 shrink-0 rounded-full bg-[#E9DFF7]" />
-                {principle}
-              </p>
-            ))}
-          </div>
-        </div>
-      </section>
+      <PhilosophyStory />
 
       <section className="px-5 py-20 lg:py-28">
         <div className="cta-panel mx-auto max-w-[1240px] px-6 py-16 text-center lg:px-16 lg:py-20">
