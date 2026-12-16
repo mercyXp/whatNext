@@ -44,6 +44,33 @@ const opportunities = [
   { title: "Social Enterprise", category: "Entrepreneurship", match: "Purpose and practical impact", fit: "Worth exploring", accent: "#292333" },
 ];
 
+function getActiveScenarioStep(list: HTMLDivElement | null, cards: Array<HTMLButtonElement | null>, viewportHeight: number) {
+  if (!list) return 1;
+
+  const listRect = list.getBoundingClientRect();
+  if (!listRect.height) return 1;
+
+  const readingLine = viewportHeight * 0.45;
+  let nextIndex = 0;
+
+  if (readingLine >= listRect.bottom) {
+    nextIndex = scenarios.length - 1;
+  } else if (readingLine > listRect.top) {
+    let closestDistance = Number.POSITIVE_INFINITY;
+    cards.forEach((card, index) => {
+      if (!card) return;
+      const cardRect = card.getBoundingClientRect();
+      const distance = Math.abs(cardRect.top + cardRect.height / 2 - readingLine);
+      if (distance < closestDistance) {
+        closestDistance = distance;
+        nextIndex = index;
+      }
+    });
+  }
+
+  return nextIndex + 1;
+}
+
 function Arrow({ className = "" }: { className?: string }) {
   return (
     <svg className={className} width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
@@ -183,9 +210,12 @@ function HowItWorksJourney() {
 export default function Home() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [demoChoice, setDemoChoice] = useState<"creative" | "accounting" | null>(null);
-  const [activeScenario, setActiveScenario] = useState(0);
-  const [selectedScenario, setSelectedScenario] = useState(0);
   const [sceneOffset, setSceneOffset] = useState({ x: 0, y: 0 });
+  const [activeStep, setActiveStep] = useState(1);
+  const [timelineDotPositions, setTimelineDotPositions] = useState<number[]>([]);
+  const scenarioListRef = useRef<HTMLDivElement>(null);
+  const scenarioCardRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const hoveredCardStepRef = useRef<number | null>(null);
 
   useEffect(() => {
     const section = document.querySelector("[data-human-question]");
@@ -199,6 +229,78 @@ export default function Home() {
     observer.observe(section);
     return () => observer.disconnect();
   }, []);
+
+  useEffect(() => {
+    const list = scenarioListRef.current;
+    if (!list) return;
+
+    const updateDotPositions = () => {
+      const listRect = list.getBoundingClientRect();
+      if (!listRect.height) return;
+
+      const positions = scenarioCardRefs.current
+        .slice(0, scenarios.length)
+        .map((card, index) => {
+          if (!card) return ((index + 0.5) / scenarios.length) * 100;
+          const cardRect = card.getBoundingClientRect();
+          return ((cardRect.top + cardRect.height / 2 - listRect.top) / listRect.height) * 100;
+        });
+      setTimelineDotPositions(positions);
+    };
+
+    updateDotPositions();
+    const resizeObserver = new ResizeObserver(updateDotPositions);
+    resizeObserver.observe(list);
+    scenarioCardRefs.current.forEach((card) => {
+      if (card) resizeObserver.observe(card);
+    });
+    return () => resizeObserver.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const list = scenarioListRef.current;
+    if (!list) return;
+
+    let frame = 0;
+    const updateActiveCard = () => {
+      frame = 0;
+      if (hoveredCardStepRef.current !== null) return;
+      const nextStep = getActiveScenarioStep(list, scenarioCardRefs.current, window.innerHeight);
+      setActiveStep((current) => current === nextStep ? current : nextStep);
+    };
+    const handleScroll = () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(updateActiveCard);
+    };
+
+    handleScroll();
+    window.addEventListener("scroll", handleScroll, { passive: true });
+    window.addEventListener("resize", handleScroll);
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      window.removeEventListener("scroll", handleScroll);
+      window.removeEventListener("resize", handleScroll);
+    };
+  }, []);
+
+  const activateCardStep = (step: number) => setActiveStep(step);
+  const activateHoveredCardStep = (step: number) => {
+    hoveredCardStepRef.current = step;
+    setActiveStep(step);
+  };
+  const restoreScrollStep = (step: number, card: HTMLButtonElement) => {
+    if (card.matches(":hover")) return;
+    if (hoveredCardStepRef.current === step) hoveredCardStepRef.current = null;
+    setActiveStep(getActiveScenarioStep(scenarioListRef.current, scenarioCardRefs.current, window.innerHeight));
+  };
+
+  const fallbackDotPositions = scenarios.map((_, index) => ((index + 0.5) / scenarios.length) * 100);
+  const dotPositions = fallbackDotPositions.map((position, index) => timelineDotPositions[index] ?? position);
+  const progressStart = dotPositions[0] ?? 10;
+  const progressEnd = dotPositions[dotPositions.length - 1] ?? 90;
+  const progressRange = Math.max(1, progressEnd - progressStart);
+  const activeIndex = activeStep - 1;
+  const progressHeight = Math.max(0, Math.min(100, ((dotPositions[activeIndex] ?? progressStart) - progressStart) / progressRange * 100));
 
   return (
     <main className="overflow-hidden bg-[#F7F3EC] text-[#292333]">
@@ -316,41 +418,22 @@ export default function Home() {
                   sizes="(max-width: 639px) 90vw, (max-width: 1023px) 42vw, 440px"
                   className="human-decision-image"
                 />
-
-                <div className={`floating-object object-graduation ${activeScenario === 0 ? "object-active" : ""}`} style={{ transform: `translate3d(${sceneOffset.x * 1.2}px, ${sceneOffset.y * 1.2}px, 0)` }}>
-                  <Image src={scenarioIcons[0]} alt="" width={54} height={54} className="human-question-icon-image" />
-                </div>
-                <div className={`floating-object object-briefcase ${activeScenario === 1 ? "object-active" : ""}`} style={{ transform: `translate3d(${sceneOffset.x * 0.8}px, ${sceneOffset.y * 0.8}px, 0)` }}>
-                  <Image src={scenarioIcons[1]} alt="" width={48} height={48} className="human-question-icon-image" />
-                </div>
-                <div className={`floating-object object-lightbulb ${activeScenario === 2 ? "object-active" : ""}`} style={{ transform: `translate3d(${sceneOffset.x * 1.4}px, ${sceneOffset.y * 1.4}px, 0)` }}>
-                  <Image src={scenarioIcons[2]} alt="" width={54} height={54} className="human-question-icon-image" />
-                </div>
-                <div className={`floating-object object-growth ${activeScenario === 3 ? "object-active" : ""}`} style={{ transform: `translate3d(${sceneOffset.x * 0.6}px, ${sceneOffset.y * 0.6}px, 0)` }}>
-                  <Image src={scenarioIcons[3]} alt="" width={54} height={54} className="human-question-icon-image" />
-                </div>
-                <div className={`floating-object object-door ${activeScenario === 4 ? "object-active" : ""}`} style={{ transform: `translate3d(${sceneOffset.x * 1.1}px, ${sceneOffset.y * 1.1}px, 0)` }}>
-                  <Image src={scenarioIcons[4]} alt="" width={46} height={46} className="human-question-icon-image" />
-                </div>
               </div>
             </div>
 
-            <div className="situation-list" role="group" aria-label="Starting points for reflection">
+            <div ref={scenarioListRef} className="situation-list" role="group" aria-label="Starting points for reflection">
               {scenarios.map((scenario, index) => (
                 <button
                   type="button"
+                  ref={(element) => { scenarioCardRefs.current[index] = element; }}
                   key={scenario.text}
-                  className={`situation-card situation-${scenario.tone} ${selectedScenario === index ? "situation-active" : ""}`}
-                  aria-pressed={selectedScenario === index}
-                  onMouseEnter={() => setActiveScenario(index)}
-                  onFocus={() => {
-                    setActiveScenario(index);
-                    setSelectedScenario(index);
-                  }}
-                  onClick={() => {
-                    setActiveScenario(index);
-                    setSelectedScenario(index);
-                  }}
+                  className={`situation-card situation-${scenario.tone} ${activeStep === index + 1 ? "situation-active" : ""}`}
+                  aria-current={activeStep === index + 1 ? "step" : undefined}
+                  onPointerEnter={() => activateHoveredCardStep(index + 1)}
+                  onPointerLeave={(event) => restoreScrollStep(index + 1, event.currentTarget)}
+                  onFocus={() => activateCardStep(index + 1)}
+                  onBlur={(event) => restoreScrollStep(index + 1, event.currentTarget)}
+                  onClick={() => activateCardStep(index + 1)}
                   style={{ "--card-index": index } as CSSProperties}
                 >
                   <span className="situation-number">{String(index + 1).padStart(2, "0")}</span>
@@ -367,6 +450,26 @@ export default function Home() {
                   <span className="situation-arrow" aria-hidden="true">↗</span>
                 </button>
               ))}
+              <aside className="situation-timeline" role="group" aria-label="Reading progress through the five scenarios">
+                <div
+                  className="situation-timeline-track"
+                  aria-hidden="true"
+                  style={{ top: `${progressStart}%`, height: `${progressRange}%` }}
+                >
+                  <span className="situation-timeline-progress" style={{ height: `${progressHeight}%` }} />
+                </div>
+                <ol className="situation-timeline-dots">
+                  {scenarios.map((_, index) => (
+                    <li
+                      key={index}
+                      aria-current={activeStep === index + 1 ? "step" : undefined}
+                      style={{ top: `${dotPositions[index]}%` }}
+                    >
+                      {String(index + 1).padStart(2, "0")}
+                    </li>
+                  ))}
+                </ol>
+              </aside>
             </div>
           </div>
 
