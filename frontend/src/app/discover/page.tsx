@@ -4,12 +4,12 @@ import { FormEvent, useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { CommitStrategy, useScribe } from "@elevenlabs/react";
 import { BrandLogo } from "@/components/ui/brand-logo";
-
-type Message = {
-  role: "mentor" | "user";
-  text: string;
-  followup?: string;
-};
+import {
+  getDiscoverySession,
+  sendDiscoveryMessage,
+  startDiscovery,
+} from "@/lib/api";
+import type { DiscoveryCard, DiscoverySession } from "@/types/discovery";
 
 type RecordingState =
   | "idle"
@@ -20,14 +20,14 @@ type RecordingState =
   | "failed"
   | "cancelled";
 
-const questions = [
-  "What feels most important to you right now: exploring a new direction, growing in your current path, or simply understanding your options?",
-  "Which activities make you lose track of time or feel naturally energising?",
-  "What skills do other people often ask you for help with?",
-];
-
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 const WAVE_BARS = Array.from({ length: 22 }, (_, index) => index);
+const SESSION_STORAGE_KEY = "whatnext-discovery-session";
+
+type LoadedSession = {
+  session: DiscoverySession;
+  token: string;
+};
 
 function formatTime(seconds: number) {
   const minutes = Math.floor(seconds / 60).toString().padStart(2, "0");
@@ -35,15 +35,19 @@ function formatTime(seconds: number) {
 }
 
 export default function DiscoverPage() {
-  const [messages, setMessages] = useState<Message[]>([
-    {
-      role: "mentor",
-      text: "Hi — I’m here to help you explore what might come next. You can start anywhere.",
-      followup: "What’s happening in your life at the moment?",
-    },
-  ]);
+  const [discovery, setDiscovery] = useState<DiscoverySession | null>(null);
+  const [sessionToken, setSessionToken] = useState("");
+  const [sessionError, setSessionError] = useState("");
+  const [sessionAttempt, setSessionAttempt] = useState(0);
+  const [loadingSession, setLoadingSession] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+  const [archivingCard, setArchivingCard] = useState<DiscoveryCard | null>(null);
+  const [submitError, setSubmitError] = useState("");
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [selectedCard, setSelectedCard] = useState<DiscoveryCard | null>(null);
+  const [exitDirection, setExitDirection] = useState<"left" | "right" | "up">("left");
   const [draft, setDraft] = useState("");
-  const [turn, setTurn] = useState(0);
   const [recordingState, setRecordingState] = useState<RecordingState>("idle");
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [waveLevel, setWaveLevel] = useState(0);
@@ -59,7 +63,9 @@ export default function DiscoverPage() {
   const previousDraftRef = useRef("");
   const liveCommittedTextRef = useRef("");
   const livePartialTextRef = useRef("");
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const submissionLockRef = useRef(false);
+  const archiveTimerRef = useRef<number | null>(null);
+  const loadPromiseRef = useRef<Promise<LoadedSession> | null>(null);
 
   const scribe = useScribe({
     modelId: "scribe_v3_live",
@@ -96,8 +102,58 @@ export default function DiscoverPage() {
   });
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages]);
+    let cancelled = false;
+    if (!loadPromiseRef.current) {
+      loadPromiseRef.current = (async () => {
+        const stored = localStorage.getItem(SESSION_STORAGE_KEY);
+        if (stored) {
+          const parsed: unknown = JSON.parse(stored);
+          if (
+            !parsed ||
+            typeof parsed !== "object" ||
+            !("sessionId" in parsed) ||
+            typeof parsed.sessionId !== "string" ||
+            !("sessionToken" in parsed) ||
+            typeof parsed.sessionToken !== "string"
+          ) {
+            throw new Error("The saved discovery-session details are invalid.");
+          }
+          const restored = await getDiscoverySession(parsed.sessionId, parsed.sessionToken);
+          return { session: restored, token: parsed.sessionToken };
+        }
+
+        const created = await startDiscovery();
+        const storedSession = { sessionId: created.session_id, sessionToken: created.session_token };
+        localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(storedSession));
+        return { session: created, token: created.session_token };
+      })();
+    }
+
+    void loadPromiseRef.current.then(({ session, token }) => {
+      if (cancelled) return;
+      setDiscovery(session);
+      setSessionToken(token);
+    }).catch((error: unknown) => {
+      if (cancelled) return;
+      setSessionError(error instanceof Error ? error.message : "The discovery session could not be loaded.");
+    }).finally(() => {
+      if (!cancelled) setLoadingSession(false);
+    });
+
+    return () => {
+      cancelled = true;
+      if (archiveTimerRef.current !== null) window.clearTimeout(archiveTimerRef.current);
+    };
+  }, [sessionAttempt]);
+
+  useEffect(() => {
+    if (!archiveOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setArchiveOpen(false);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [archiveOpen]);
 
   useEffect(() => {
     if (recordingState !== "recording") return;
@@ -364,144 +420,382 @@ export default function DiscoverPage() {
     if (blob) void transcribe(blob);
   }
 
-  function submit(event: FormEvent) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!draft.trim() || ["requesting", "recording", "processing"].includes(recordingState)) return;
-    const userMessage = draft.trim();
-    setMessages((current) => [...current, { role: "user", text: userMessage }]);
-    setDraft("");
-    audioBlobRef.current = null;
-    setVoiceError("");
-    setRecordingState("idle");
-    const nextTurn = turn;
-    setTurn((current) => current + 1);
-    window.setTimeout(() => {
-      setMessages((current) => [
+    const activeCard = discovery?.active_card;
+    const responseText = draft.trim();
+    if (
+      !activeCard ||
+      !discovery ||
+      !sessionToken ||
+      !responseText ||
+      busy ||
+      submissionLockRef.current
+    ) return;
+
+    submissionLockRef.current = true;
+    setSubmitting(true);
+    setSubmitError("");
+    try {
+      const result = await sendDiscoveryMessage(
+        discovery.session_id,
+        sessionToken,
+        activeCard.question_id,
+        responseText,
+      );
+      setDraft("");
+      setVoiceError("");
+      audioBlobRef.current = null;
+      setCanRetryTranscription(false);
+      setRecordingState("idle");
+      setExitDirection(
+        result.completed_card.sequence_number % 3 === 1
+          ? "left"
+          : result.completed_card.sequence_number % 3 === 2
+            ? "right"
+            : "up",
+      );
+      setDiscovery((current) => current && ({
         ...current,
-        { role: "mentor", text: "", followup: questions[nextTurn % questions.length] },
-      ]);
-    }, 450);
+        completed_cards: [...current.completed_cards, result.completed_card],
+      }));
+      setArchivingCard(result.completed_card);
+      setArchiving(true);
+      archiveTimerRef.current = window.setTimeout(() => {
+        setDiscovery((current) => current && ({
+          ...current,
+          active_card: result.active_card,
+        }));
+        setArchivingCard(null);
+        setArchiving(false);
+        archiveTimerRef.current = null;
+      }, 420);
+    } catch (error) {
+      setSubmitError(
+        error instanceof Error ? error.message : "Your reflection could not be saved. Please retry.",
+      );
+    } finally {
+      submissionLockRef.current = false;
+      setSubmitting(false);
+    }
   }
 
-  const busy = ["requesting", "recording", "processing"].includes(recordingState);
+  function startNewArchive() {
+    localStorage.removeItem(SESSION_STORAGE_KEY);
+    loadPromiseRef.current = null;
+    setLoadingSession(true);
+    setSessionError("");
+    setDiscovery(null);
+    setSessionToken("");
+    setDraft("");
+    setArchivingCard(null);
+    setArchiving(false);
+    setSessionAttempt((attempt) => attempt + 1);
+  }
+
+  function retrySessionLoad() {
+    loadPromiseRef.current = null;
+    setLoadingSession(true);
+    setSessionError("");
+    setSessionAttempt((attempt) => attempt + 1);
+  }
+
+  function openArchive(card?: DiscoveryCard) {
+    setSelectedCard(card ?? completedCards[0] ?? null);
+    setArchiveOpen(true);
+  }
+
+  const voiceBusy = ["requesting", "recording", "processing"].includes(recordingState);
+  const busy = voiceBusy || submitting || archiving || loadingSession;
   const showVoiceStatus = recordingState !== "idle";
+  const activeCard = discovery?.active_card ?? null;
+  const displayedCard = archivingCard ?? activeCard;
+  const completedCards = discovery?.completed_cards ?? [];
 
   return (
-    <main className="min-h-screen bg-[#F7F3EC]">
-      <nav className="flex h-[72px] items-center justify-between border-b border-[#E9DFF7] px-5 md:px-8">
+    <main className="discovery-page">
+      <nav className="discovery-nav">
         <BrandLogo />
-        <div className="text-xs font-bold uppercase tracking-widest text-[#625A68]">Anonymous discovery</div>
+        <span className="discovery-nav-label">A private space to explore what comes next</span>
+        <button
+          type="button"
+          className="archive-mobile-trigger"
+          onClick={() => openArchive()}
+          disabled={!completedCards.length}
+          aria-label={`Open Discovery Archive, ${completedCards.length} completed reflections`}
+        >
+          <ArchiveIcon />
+          <span>{completedCards.length}</span>
+        </button>
       </nav>
-      <div className="mx-auto grid min-h-[calc(100vh-72px)] max-w-[1100px] md:grid-cols-[220px_1fr]">
-        <aside className="hidden border-r border-[#E9DFF7] px-6 py-8 md:block">
-          <p className="text-xs font-bold uppercase tracking-[0.18em] text-[#625A68]">Discovery</p>
-          <div className="mt-6 space-y-5 text-sm">
-            <div className="font-bold">Conversation</div>
-            <div className="text-[#625A68]">Your profile</div>
-            <div className="text-[#625A68]">Possibilities</div>
+
+      {loadingSession && (
+        <div className="discovery-state" role="status">
+          <span className="discovery-loader" aria-hidden="true" />
+          <p>Opening your Discovery Archive…</p>
+        </div>
+      )}
+
+      {sessionError && (
+        <section className="discovery-state discovery-state-error" role="alert">
+          <p className="discovery-eyebrow">A moment, please</p>
+          <h1>We couldn’t open your archive.</h1>
+          <p>{sessionError}</p>
+          <div className="discovery-state-actions">
+            <button type="button" onClick={retrySessionLoad}>Try again</button>
+            <button type="button" className="discovery-secondary-button" onClick={startNewArchive}>
+              Start a new archive
+            </button>
           </div>
-        </aside>
-        <section className="flex min-h-[calc(100vh-72px)] flex-col">
-          <div className="flex-1 space-y-6 overflow-y-auto px-5 py-8 md:px-12">
-            {messages.map((message, index) => (
-              <div key={index} className={`flex ${message.role === "user" ? "justify-end" : "justify-start"}`}>
-                {message.role === "mentor" && <div className="mr-3 mt-1 grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[#A78BDB] text-xs font-bold text-white">WN</div>}
-                <div                 className={`max-w-[620px] rounded-3xl px-5 py-4 ${message.role === "user" ? "rounded-br-md bg-[#E9DFF7] text-[#29213A]" : "rounded-tl-md bg-white text-[#292333]"}`}>
-                  {message.text && (
-                    <p className={message.role === "mentor" ? "mentor-handwriting" : "user-message"}>
-                      {message.text}
-                    </p>
+        </section>
+      )}
+
+      {discovery && activeCard && (
+        <div className="discovery-content">
+          <header className="discovery-heading">
+            <p className="discovery-eyebrow">A little more of your story</p>
+            <h1>The Discovery Archive</h1>
+            <p>One thoughtful question at a time. Your reflections stay together as your story unfolds.</p>
+          </header>
+
+          <div className="discovery-workspace">
+            <section className="active-card-stage" aria-labelledby="active-question">
+              <div className="active-card-caption">
+                <span>YOUR CURRENT REFLECTION</span>
+                <span>{String(activeCard.sequence_number).padStart(2, "0")}</span>
+              </div>
+              <div
+                key={displayedCard?.question_id}
+                className={`reflection-card${archiving ? " reflection-card-archiving" : ""}`}
+                data-swipe={exitDirection}
+                style={{
+                  "--card-exit-x": exitDirection === "left" ? "-18vw" : "18vw",
+                  "--card-exit-y": exitDirection === "up" ? "-18vh" : "0",
+                } as CSSProperties}
+              >
+                <div className="reflection-card-edge" aria-hidden="true" />
+                <div className="reflection-card-content">
+                  <div className="reflection-card-topline">
+                    <span className="reflection-sequence">REFLECTION {String(displayedCard?.sequence_number ?? activeCard.sequence_number).padStart(2, "0")}</span>
+                    <span className="mentor-signature"><span>WN</span> AI MENTOR</span>
+                  </div>
+                  <div className="reflection-mentor-mark" aria-hidden="true">WN</div>
+                  {displayedCard?.lead_in && <p className="reflection-lead-in">{displayedCard.lead_in}</p>}
+                  <h2
+                    id="active-question"
+                    className="reflection-question mentor-handwriting"
+                    aria-live="polite"
+                    aria-atomic="true"
+                  >
+                    {displayedCard?.question ?? activeCard.question}
+                  </h2>
+                  <span className="reflection-lime-rule" aria-hidden="true" />
+
+                  {archiving ? (
+                    <div className="reflection-saved-answer" aria-live="polite">
+                      <span>Your reflection</span>
+                      <p className="user-message">{displayedCard?.answer}</p>
+                      {displayedCard?.mentor_response && <p className="reflection-response-note">{displayedCard.mentor_response}</p>}
+                      <span className="reflection-sealed"><span aria-hidden="true">✓</span> Added to your archive</span>
+                    </div>
+                  ) : (
+                    <form onSubmit={submit} className="reflection-form">
+                      <label htmlFor="reflection-answer">Your response</label>
+                      <div className="reflection-input-wrap">
+                        <textarea
+                          id="reflection-answer"
+                          value={draft}
+                          onChange={(event) => setDraft(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (
+                              event.key === "Enter" &&
+                              !event.shiftKey &&
+                              !event.nativeEvent.isComposing
+                            ) {
+                              event.preventDefault();
+                              event.currentTarget.form?.requestSubmit();
+                            }
+                          }}
+                          rows={4}
+                          maxLength={4000}
+                          disabled={submitting || archiving || loadingSession}
+                          placeholder="Take your time. There’s no right answer…"
+                          aria-label="Your reflection"
+                        />
+                        <div className="reflection-input-tools">
+                          <span>Enter to save · Shift + Enter for a new line</span>
+                          <button
+                            type="button"
+                            onClick={() => void startRecording()}
+                            disabled={busy}
+                            aria-label={recordingState === "ready" ? "Record another response" : "Record a spoken response"}
+                            title="Record a spoken response"
+                          >
+                            <MicrophoneIcon />
+                          </button>
+                        </div>
+                      </div>
+
+                      {showVoiceStatus && (
+                        <div className="reflection-voice-status" aria-live="polite">
+                          <div className="reflection-voice-copy">
+                            {recordingState === "recording" && <span className="recording-dot" aria-hidden="true" />}
+                            <div>
+                              <p>
+                                {recordingState === "requesting" && "Waiting for microphone permission…"}
+                                {recordingState === "recording" && `Listening · ${formatTime(recordingSeconds)}`}
+                                {recordingState === "processing" && "Transcribing your recording…"}
+                                {recordingState === "ready" && "Transcript ready — review it above."}
+                                {recordingState === "failed" && "We couldn’t transcribe that recording."}
+                                {recordingState === "cancelled" && "Recording cancelled."}
+                              </p>
+                              {recordingState === "recording" && (
+                                <div className="voice-waveform" role="img" aria-label="Live microphone audio level">
+                                  {WAVE_BARS.map((bar) => (
+                                    <span
+                                      key={bar}
+                                      style={{
+                                        "--bar-height": `${Math.max(4, (0.12 + waveLevel * (0.25 + Math.abs(Math.sin(bar * 1.7)) * 0.75)) * 28)}px`,
+                                      } as CSSProperties}
+                                    />
+                                  ))}
+                                </div>
+                              )}
+                              {recordingState === "failed" && voiceError && <small>{voiceError}</small>}
+                            </div>
+                          </div>
+                          <div className="reflection-voice-actions">
+                            {(recordingState === "requesting" || recordingState === "recording" || recordingState === "processing") && (
+                              <button type="button" className="voice-text-button" onClick={cancelVoiceInput}>Cancel</button>
+                            )}
+                            {recordingState === "recording" && (
+                              <button type="button" className="voice-stop-button" onClick={stopRecording}>Stop</button>
+                            )}
+                            {recordingState === "failed" && canRetryTranscription && (
+                              <button type="button" className="voice-text-button" onClick={retryTranscription}>Retry</button>
+                            )}
+                            {(recordingState === "ready" || recordingState === "failed" || recordingState === "cancelled") && (
+                              <button type="button" className="voice-text-button" onClick={discardRecording}>
+                                {recordingState === "ready" ? "Discard" : "Dismiss"}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {submitError && <p className="reflection-error" role="alert">{submitError}</p>}
+                      <div className="reflection-submit-row">
+                        <span>Your answer is saved with this question.</span>
+                        <button type="submit" disabled={!draft.trim() || busy}>
+                          {submitting ? "Saving…" : "Save reflection"} <span aria-hidden="true">↗</span>
+                        </button>
+                      </div>
+                    </form>
                   )}
-                  {message.followup && <p className="mentor-handwriting mentor-followup">{message.followup}</p>}
+                  <p className="reflection-privacy">Your reflections are saved to this private session and sent to OpenAI for follow-up questions. Voice recordings are discarded after transcription.</p>
                 </div>
               </div>
-            ))}
-            <div ref={bottomRef} />
-          </div>
-          <form onSubmit={submit} className="sticky bottom-0 border-t border-[#E9DFF7] bg-[#F7F3EC] p-4 pb-[max(1rem,env(safe-area-inset-bottom))] md:px-12 md:py-6">
-            {showVoiceStatus && (
-              <div className="mx-auto mb-3 flex max-w-[760px] flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E9DFF7] bg-white px-4 py-3" aria-live="polite">
-                <div className="flex min-w-0 flex-1 items-center gap-3">
-                  {recordingState === "recording" && <span className="recording-dot" aria-hidden="true" />}
-                  <div className="min-w-0">
-                    <p className="text-sm font-bold text-[#292333]">
-                      {recordingState === "requesting" && "Waiting for microphone permission…"}
-                      {recordingState === "recording" && `Recording · ${formatTime(recordingSeconds)}`}
-                      {recordingState === "processing" && "Transcribing your recording…"}
-                      {recordingState === "ready" && "Transcript ready — review and edit it below."}
-                      {recordingState === "failed" && "We couldn’t transcribe that recording."}
-                      {recordingState === "cancelled" && "Recording cancelled."}
-                    </p>
-                    {recordingState === "recording" && (
-                      <div className="voice-waveform" role="img" aria-label="Live microphone audio level">
-                        {WAVE_BARS.map((bar) => (
-                          <span
-                            key={bar}
-                            style={{
-                              "--bar-height": `${Math.max(4, (0.12 + waveLevel * (0.25 + Math.abs(Math.sin(bar * 1.7)) * 0.75)) * 28)}px`,
-                            } as CSSProperties}
-                          />
-                        ))}
-                      </div>
-                    )}
-                    {recordingState === "failed" && voiceError && <p className="mt-1 text-xs leading-5 text-[#625A68]">{voiceError}</p>}
-                  </div>
+            </section>
+
+            <aside className="archive-box" aria-labelledby="archive-box-heading">
+              <div className="archive-box-lip" aria-hidden="true" />
+              <div className="archive-box-content">
+                <p className="discovery-eyebrow">Collected along the way</p>
+                <div className="archive-box-title-row">
+                  <h2 id="archive-box-heading">Your discoveries</h2>
+                  <span className="archive-count">{String(completedCards.length).padStart(2, "0")}</span>
                 </div>
-                <div className="flex shrink-0 items-center gap-2">
-                  {recordingState === "recording" && (
-                    <button type="button" onClick={cancelVoiceInput} className="voice-text-button">Cancel</button>
-                  )}
-                  {(recordingState === "requesting" || recordingState === "processing") && (
-                    <button type="button" onClick={cancelVoiceInput} className="voice-text-button">Cancel</button>
-                  )}
-                  {recordingState === "recording" && (
-                    <button type="button" onClick={stopRecording} className="voice-stop-button" aria-label="Stop recording">Stop</button>
-                  )}
-                  {recordingState === "failed" && canRetryTranscription && (
-                    <button type="button" onClick={retryTranscription} className="voice-text-button">Retry</button>
-                  )}
-                  {(recordingState === "ready" || recordingState === "failed" || recordingState === "cancelled") && (
-                    <button type="button" onClick={discardRecording} className="voice-text-button">
-                      {recordingState === "ready" ? "Discard" : "Dismiss"}
+                {completedCards.length ? (
+                  <>
+                    <div className="archive-card-stack">
+                      {completedCards.slice(-3).map((card) => (
+                        <button
+                          type="button"
+                          key={card.id}
+                          className="archive-preview-card"
+                          onClick={() => openArchive(card)}
+                          aria-label={`Read reflection ${card.sequence_number}: ${card.question}`}
+                        >
+                          <span>{String(card.sequence_number).padStart(2, "0")} / REFLECTION</span>
+                          <strong>{card.question}</strong>
+                          <small>{card.answer}</small>
+                        </button>
+                      ))}
+                    </div>
+                    <button type="button" className="archive-open-button" onClick={() => openArchive()}>
+                      Open the archive <span aria-hidden="true">↗</span>
                     </button>
-                  )}
-                </div>
+                  </>
+                ) : (
+                  <div className="archive-empty-state">
+                    <span className="archive-empty-mark" aria-hidden="true">✳</span>
+                    <h3>A space for what you discover.</h3>
+                    <p>Your completed reflections will gather here, question and answer together.</p>
+                  </div>
+                )}
+              </div>
+            </aside>
+          </div>
+
+          <p className="discovery-footnote">A gentle conversation, at your pace. Your anonymous archive is available for 7 days.</p>
+        </div>
+      )}
+
+      {archiveOpen && (
+        <div
+          className="archive-modal-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setArchiveOpen(false);
+          }}
+        >
+          <section className="archive-modal" role="dialog" aria-modal="true" aria-labelledby="archive-modal-title">
+            <header className="archive-modal-header">
+              <div>
+                <p className="discovery-eyebrow">Your journey, in your words</p>
+                <h2 id="archive-modal-title">Discovery Archive <span>{completedCards.length}</span></h2>
+              </div>
+              <button type="button" onClick={() => setArchiveOpen(false)} aria-label="Close archive">×</button>
+            </header>
+            {completedCards.length ? (
+              <div className="archive-modal-body">
+                <nav className="archive-modal-list" aria-label="Completed reflections">
+                  {completedCards.map((card) => (
+                    <button
+                      type="button"
+                      key={card.id}
+                      className={selectedCard?.id === card.id ? "archive-modal-list-item is-selected" : "archive-modal-list-item"}
+                      onClick={() => setSelectedCard(card)}
+                      aria-pressed={selectedCard?.id === card.id}
+                    >
+                      <span>{String(card.sequence_number).padStart(2, "0")}</span>
+                      <strong>{card.question}</strong>
+                    </button>
+                  ))}
+                </nav>
+                {selectedCard && (
+                  <article className="archive-detail-card">
+                    <p className="discovery-eyebrow">Reflection {String(selectedCard.sequence_number).padStart(2, "0")}</p>
+                    <h3 className="mentor-handwriting">{selectedCard.question}</h3>
+                    <span className="reflection-lime-rule" aria-hidden="true" />
+                    <p className="archive-detail-answer">{selectedCard.answer}</p>
+                    {selectedCard.completed_at && (
+                      <time dateTime={selectedCard.completed_at}>
+                        {new Intl.DateTimeFormat(undefined, { dateStyle: "long", timeStyle: "short" }).format(new Date(selectedCard.completed_at))}
+                      </time>
+                    )}
+                  </article>
+                )}
+              </div>
+            ) : (
+              <div className="archive-empty-state archive-modal-empty">
+                <span className="archive-empty-mark" aria-hidden="true">✳</span>
+                <h3>Your archive is just beginning.</h3>
+                <p>Save your first reflection and it will be waiting here whenever you return.</p>
               </div>
             )}
-            <div className="mx-auto flex max-w-[760px] items-end gap-2 rounded-[26px] border border-[#A78BDB] bg-white p-2 pl-4 shadow-sm focus-within:border-[#7250B5] sm:gap-3 sm:pl-5">
-              <textarea
-                value={draft}
-                onChange={(event) => setDraft(event.target.value)}
-                rows={1}
-                placeholder="Share what’s on your mind..."
-                aria-label="Your response"
-                className="max-h-32 min-h-12 flex-1 resize-none border-0 bg-transparent py-3 font-[family-name:var(--font-manrope)] text-sm text-[#29213A] outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => void startRecording()}
-                disabled={busy}
-                aria-label={recordingState === "ready" ? "Record another response" : "Record a spoken response"}
-                title="Record a spoken response"
-                className="grid h-12 w-12 shrink-0 place-items-center rounded-full bg-[#7250B5] text-white transition hover:bg-[#49336D] disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <MicrophoneIcon />
-              </button>
-              <button
-                type="submit"
-                disabled={!draft.trim() || busy}
-                className="grid h-12 w-12 shrink-0 place-items-center rounded-full bg-[#49336D] text-xl text-white transition hover:bg-[#7250B5] disabled:cursor-not-allowed disabled:opacity-45"
-                aria-label="Send message"
-              >
-                ↑
-              </button>
-            </div>
-            <p className="mt-3 text-center text-xs text-[#625A68]">
-              What you share is private. Voice recordings are sent for transcription and then discarded.
-            </p>
-          </form>
-        </section>
-      </div>
+          </section>
+        </div>
+      )}
     </main>
   );
 }
@@ -511,6 +805,14 @@ function MicrophoneIcon() {
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
       <rect x="9" y="3" width="6" height="12" rx="3" stroke="currentColor" strokeWidth="1.8" />
       <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3m-4 0h8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function ArchiveIcon() {
+  return (
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="M4 7.5h16v12H4zM3 4h18v3.5H3zM9 11.5h6" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   );
 }
