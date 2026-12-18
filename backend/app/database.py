@@ -66,11 +66,51 @@ class DiscoveryCard(Base):
     identified_insights: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     missing_information: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     ready_for_recommendations: Mapped[bool] = mapped_column(default=False, nullable=False)
+    relevance_category: Mapped[str | None] = mapped_column(String)
+    relevance_reason: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String, default="active", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
     )
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class GuidanceArtifact(Base):
+    __tablename__ = "guidance_artifacts"
+    __table_args__ = (
+        CheckConstraint("kind in ('possibilities', 'comparison', 'pathway', 'profile_note')"),
+        Index("ix_guidance_artifacts_session_kind", "anonymous_session_id", "kind"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    anonymous_session_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("anonymous_sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+
+
+def ensure_schema(engine: Engine) -> None:
+    """Create missing tables and add relevance columns on archives created before them."""
+    Base.metadata.create_all(engine)
+    dialect = engine.dialect.name
+    with engine.begin() as connection:
+        if dialect == "sqlite":
+            columns = {row[1] for row in connection.execute(text("PRAGMA table_info(discovery_cards)"))}
+            if "relevance_category" not in columns:
+                connection.execute(text("ALTER TABLE discovery_cards ADD COLUMN relevance_category VARCHAR"))
+            if "relevance_reason" not in columns:
+                connection.execute(text("ALTER TABLE discovery_cards ADD COLUMN relevance_reason TEXT"))
+            return
+        connection.execute(text(
+            "ALTER TABLE discovery_cards ADD COLUMN IF NOT EXISTS relevance_category text"
+        ))
+        connection.execute(text(
+            "ALTER TABLE discovery_cards ADD COLUMN IF NOT EXISTS relevance_reason text"
+        ))
 
 
 @lru_cache(maxsize=4)

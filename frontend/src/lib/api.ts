@@ -3,6 +3,7 @@ import type {
   DiscoverySession,
   DiscoveryStart,
 } from "@/types/discovery";
+import type { Comparison, GuidanceState, MentorMode, Pathway, Possibilities } from "@/types/guidance";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -60,5 +61,63 @@ export async function sendDiscoveryMessage(
       "X-Session-Token": sessionToken,
     },
     body: JSON.stringify({ session_id: sessionId, question_id: questionId, message }),
+  });
+}
+
+function sessionHeaders(sessionToken: string): HeadersInit {
+  return {
+    "Content-Type": "application/json",
+    "X-Session-Token": sessionToken,
+  };
+}
+
+export async function fetchMentorMode(): Promise<MentorMode> {
+  return requestJson<MentorMode>(`${API_URL}/api/v1/health`);
+}
+
+export async function fetchGuidance(sessionId: string, sessionToken: string): Promise<GuidanceState> {
+  return requestJson<GuidanceState>(`${API_URL}/api/v1/discovery/guidance/${encodeURIComponent(sessionId)}`, {
+    headers: { "X-Session-Token": sessionToken },
+    cache: "no-store",
+  });
+}
+
+export async function createPossibilities(sessionId: string, sessionToken: string): Promise<Possibilities> {
+  return requestJson<Possibilities>(`${API_URL}/api/v1/discovery/possibilities`, {
+    method: "POST",
+    headers: sessionHeaders(sessionToken),
+    body: JSON.stringify({ session_id: sessionId }),
+  });
+}
+
+export async function comparePossibilities(
+  sessionId: string,
+  sessionToken: string,
+  possibilityIds: string[],
+): Promise<Comparison> {
+  return requestJson<Comparison>(`${API_URL}/api/v1/discovery/compare`, {
+    method: "POST",
+    headers: sessionHeaders(sessionToken),
+    body: JSON.stringify({ session_id: sessionId, possibility_ids: possibilityIds }),
+  });
+}
+
+export async function createPathway(
+  sessionId: string,
+  sessionToken: string,
+  possibilityId: string,
+): Promise<Pathway> {
+  return requestJson<Pathway>(`${API_URL}/api/v1/discovery/pathway`, {
+    method: "POST",
+    headers: sessionHeaders(sessionToken),
+    body: JSON.stringify({ session_id: sessionId, possibility_id: possibilityId }),
+  });
+}
+
+export async function saveProfileNote(sessionId: string, sessionToken: string, note: string): Promise<{ note: string }> {
+  return requestJson<{ note: string }>(`${API_URL}/api/v1/discovery/profile-note`, {
+    method: "POST",
+    headers: sessionHeaders(sessionToken),
+    body: JSON.stringify({ session_id: sessionId, note }),
   });
 }

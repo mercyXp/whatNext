@@ -1,6 +1,8 @@
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import json
 import logging
 import os
 from pathlib import Path
@@ -16,21 +18,52 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, Field
 
+from app.ai.classifier import Classification, classify_message, guidance_note
+from app.ai.guidance import (
+    CompareResponse,
+    PathwayResponse,
+    PossibilitiesResponse,
+    Turn,
+    build_comparison,
+    build_pathway,
+    build_possibilities,
+)
+from app.ai.local_mentor import local_mentor_reply
 from app.ai.providers.mentor import (
     MentorNotConfiguredError,
     MentorProviderError,
+    MentorReply,
     generate_mentor_reply,
 )
 from app.ai.providers.speech_to_text import get_speech_to_text_provider
-from app.database import AnonymousSession, DiscoveryCard, get_engine
+from app.database import AnonymousSession, DiscoveryCard, GuidanceArtifact, ensure_schema, get_engine
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="What Next API", version="0.1.0")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        ensure_schema(get_engine())
+    except Exception:
+        logger.exception("Database schema was not prepared at startup")
+    yield
+
+
+app = FastAPI(title="What Next API", version="0.2.0", lifespan=lifespan)
+_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -48,6 +81,8 @@ class DiscoveryCardResponse(BaseModel):
     identified_insights: list[str]
     missing_information: list[str]
     ready_for_recommendations: bool
+    relevance_category: str | None = None
+    relevance_reason: str | None = None
     status: str
     created_at: datetime
     completed_at: datetime | None
@@ -91,9 +126,44 @@ class RealtimeScribeTokenResponse(BaseModel):
     token: str
 
 
+class SessionBody(BaseModel):
+    session_id: UUID
+
+
+class CompareBody(BaseModel):
+    session_id: UUID
+    possibility_ids: list[str] = Field(min_length=2, max_length=3)
+
+
+class PathwayBody(BaseModel):
+    session_id: UUID
+    possibility_id: str = Field(min_length=1, max_length=80)
+
+
+class ProfileNoteBody(BaseModel):
+    session_id: UUID
+    note: str = Field(max_length=2000)
+
+
+class ProfileNoteResponse(BaseModel):
+    note: str
+
+
+class GuidanceStateResponse(BaseModel):
+    possibilities: PossibilitiesResponse | None = None
+    comparison: CompareResponse | None = None
+    pathway: PathwayResponse | None = None
+    profile_note: str = ""
+
+
 @app.get("/api/v1/health")
 def health():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "mentor": "openai" if (os.getenv("OPENAI_API_KEY") or "").strip() else "local",
+        "speech_batch": bool((os.getenv("OPENAI_API_KEY") or "").strip()),
+        "speech_realtime": bool((os.getenv("ELEVENLABS_API_KEY") or "").strip()),
+    }
 
 
 @app.post("/api/v1/speech/realtime-token", response_model=RealtimeScribeTokenResponse)
@@ -166,7 +236,7 @@ def start_discovery():
     try:
         with engine.connect() as connection:
             connection.execute(text("select 1"))
-        reply = generate_mentor_reply([], is_initial=True)
+        reply, classification = _generate_reply([], is_initial=True)
         session_id = uuid4()
         session_token = token_urlsafe(32)
         expires_at = datetime.now(timezone.utc) + timedelta(days=7)
@@ -181,6 +251,8 @@ def start_discovery():
             identified_insights=reply.identified_insights,
             missing_information=reply.missing_information,
             ready_for_recommendations=reply.ready_for_recommendations,
+            relevance_category=classification.category,
+            relevance_reason=classification.reason,
         )
         with Session(engine, expire_on_commit=False) as db, db.begin():
             db.add(AnonymousSession(
@@ -279,9 +351,16 @@ def discovery_message(
                 )
                 .order_by(DiscoveryCard.sequence_number)
             ))
-            history = _build_ai_history(completed_cards, current_card, answer)
+            profile_note = _profile_note(db, request.session_id)
+            history = _build_ai_history(completed_cards, current_card, answer, profile_note)
+            pending_question = current_card.question
+            last_stage = current_card.conversation_stage
 
-        reply = generate_mentor_reply(history)
+        reply, classification = _generate_reply(
+            history,
+            pending_question=pending_question,
+            last_stage=last_stage,
+        )
 
         with Session(engine, expire_on_commit=False) as db, db.begin():
             _authorize_session(db, request.session_id, session_token)
@@ -302,6 +381,8 @@ def discovery_message(
             current_card.identified_insights = reply.identified_insights
             current_card.missing_information = reply.missing_information
             current_card.ready_for_recommendations = reply.ready_for_recommendations
+            current_card.relevance_category = classification.category
+            current_card.relevance_reason = classification.reason
             current_card.status = "completed"
             current_card.completed_at = datetime.now(timezone.utc)
             db.flush()
@@ -316,6 +397,8 @@ def discovery_message(
                 identified_insights=reply.identified_insights,
                 missing_information=reply.missing_information,
                 ready_for_recommendations=reply.ready_for_recommendations,
+                relevance_category=classification.category,
+                relevance_reason=classification.reason,
             )
             db.add(next_card)
             db.flush()
@@ -330,6 +413,101 @@ def discovery_message(
             status_code=503,
             detail="Your response could not be saved to the archive. Please retry.",
         ) from error
+
+
+@app.post("/api/v1/discovery/possibilities", response_model=PossibilitiesResponse)
+def create_possibilities(
+    body: SessionBody,
+    session_token: str = Header(alias="X-Session-Token", min_length=16),
+):
+    engine = _configured_engine()
+    try:
+        with Session(engine, expire_on_commit=False) as db, db.begin():
+            _authorize_session(db, body.session_id, session_token)
+            result = build_possibilities(_completed_turns(db, body.session_id), _profile_note(db, body.session_id))
+            db.add(_artifact(body.session_id, "possibilities", result.model_dump()))
+            return result
+    except SQLAlchemyError as error:
+        logger.exception("Could not save possibilities")
+        raise HTTPException(status_code=503, detail="Possibilities could not be saved. Please retry.") from error
+
+
+@app.post("/api/v1/discovery/compare", response_model=CompareResponse)
+def create_comparison(
+    body: CompareBody,
+    session_token: str = Header(alias="X-Session-Token", min_length=16),
+):
+    engine = _configured_engine()
+    try:
+        with Session(engine, expire_on_commit=False) as db, db.begin():
+            _authorize_session(db, body.session_id, session_token)
+            possibilities = _stored_possibilities(db, body.session_id)
+            selected = _select_possibilities(possibilities, body.possibility_ids)
+            result = build_comparison(selected)
+            db.add(_artifact(body.session_id, "comparison", result.model_dump()))
+            return result
+    except SQLAlchemyError as error:
+        logger.exception("Could not save a comparison")
+        raise HTTPException(status_code=503, detail="The comparison could not be saved. Please retry.") from error
+
+
+@app.post("/api/v1/discovery/pathway", response_model=PathwayResponse)
+def create_pathway(
+    body: PathwayBody,
+    session_token: str = Header(alias="X-Session-Token", min_length=16),
+):
+    engine = _configured_engine()
+    try:
+        with Session(engine, expire_on_commit=False) as db, db.begin():
+            _authorize_session(db, body.session_id, session_token)
+            possibilities = _stored_possibilities(db, body.session_id)
+            selected = _select_possibilities(possibilities, [body.possibility_id])
+            result = build_pathway(selected[0])
+            db.add(_artifact(body.session_id, "pathway", result.model_dump()))
+            return result
+    except SQLAlchemyError as error:
+        logger.exception("Could not save a pathway")
+        raise HTTPException(status_code=503, detail="The pathway could not be saved. Please retry.") from error
+
+
+@app.post("/api/v1/discovery/profile-note", response_model=ProfileNoteResponse)
+def save_profile_note(
+    body: ProfileNoteBody,
+    session_token: str = Header(alias="X-Session-Token", min_length=16),
+):
+    engine = _configured_engine()
+    note = " ".join(body.note.split())
+    try:
+        with Session(engine, expire_on_commit=False) as db, db.begin():
+            _authorize_session(db, body.session_id, session_token)
+            db.add(_artifact(body.session_id, "profile_note", {"note": note}))
+            return ProfileNoteResponse(note=note)
+    except SQLAlchemyError as error:
+        logger.exception("Could not save a profile note")
+        raise HTTPException(status_code=503, detail="That correction could not be saved. Please retry.") from error
+
+
+@app.get("/api/v1/discovery/guidance/{session_id}", response_model=GuidanceStateResponse)
+def get_guidance(
+    session_id: UUID,
+    session_token: str = Header(alias="X-Session-Token", min_length=16),
+):
+    engine = _configured_engine()
+    try:
+        with Session(engine, expire_on_commit=False) as db:
+            _authorize_session(db, session_id, session_token)
+            possibilities = _validate_artifact(db, session_id, "possibilities", PossibilitiesResponse)
+            comparison = _validate_artifact(db, session_id, "comparison", CompareResponse)
+            pathway = _validate_artifact(db, session_id, "pathway", PathwayResponse)
+            return GuidanceStateResponse(
+                possibilities=possibilities,
+                comparison=comparison,
+                pathway=pathway,
+                profile_note=_profile_note(db, session_id),
+            )
+    except SQLAlchemyError as error:
+        logger.exception("Could not load guidance")
+        raise HTTPException(status_code=503, detail="Saved guidance could not be loaded. Please retry.") from error
 
 
 def _configured_engine():
@@ -384,6 +562,7 @@ def _build_ai_history(
     completed_cards: list[DiscoveryCard],
     current_card: DiscoveryCard,
     answer: str,
+    profile_note: str = "",
 ) -> list[dict[str, str]]:
     history: list[dict[str, str]] = []
     insights: list[str] = []
@@ -400,8 +579,10 @@ def _build_ai_history(
         missing_information.extend(card.missing_information)
     insights.extend(current_card.identified_insights)
     missing_information.extend(current_card.missing_information)
-    if insights or missing_information:
+    if insights or missing_information or profile_note:
         context_parts = ["Use this prior discovery context without treating AI hypotheses as confirmed facts."]
+        if profile_note:
+            context_parts.append(f"Correction from the person, in their own words: {profile_note}")
         if insights:
             context_parts.append(f"Identified insights: {'; '.join(dict.fromkeys(insights))}")
         if missing_information:
@@ -427,10 +608,128 @@ def _serialize_card(card: DiscoveryCard) -> DiscoveryCardResponse:
         identified_insights=card.identified_insights,
         missing_information=card.missing_information,
         ready_for_recommendations=card.ready_for_recommendations,
+        relevance_category=card.relevance_category,
+        relevance_reason=card.relevance_reason,
         status=card.status,
         created_at=card.created_at,
         completed_at=card.completed_at,
     )
+
+
+def _generate_reply(
+    history: list[dict[str, str]],
+    *,
+    is_initial: bool = False,
+    pending_question: str | None = None,
+    last_stage: str | None = None,
+) -> tuple[MentorReply, Classification]:
+    if is_initial:
+        classification = Classification(
+            category="A",
+            task="opening",
+            reason="Opening a discovery conversation.",
+            history_used=False,
+            supportive=False,
+        )
+    else:
+        latest = ""
+        prior: list[dict[str, str]] = []
+        skipped_latest = False
+        for item in reversed(history):
+            if not skipped_latest and item.get("role") == "user":
+                latest = item.get("content", "")
+                skipped_latest = True
+                continue
+            prior.append(item)
+        prior.reverse()
+        classification = classify_message(
+            latest,
+            prior,
+            pending_question=pending_question,
+            last_stage=last_stage,
+        )
+    note = guidance_note(classification)
+    try:
+        reply = generate_mentor_reply(history, is_initial=is_initial, guidance_note=note)
+    except MentorNotConfiguredError:
+        logger.info("Using the on-device mentor because no hosted model key is configured")
+        reply = local_mentor_reply(
+            history,
+            classification,
+            is_initial=is_initial,
+            pending_question=pending_question,
+        )
+    return reply, classification
+
+
+def _completed_turns(db: Session, session_id: UUID) -> list[Turn]:
+    cards = db.scalars(
+        select(DiscoveryCard)
+        .where(
+            DiscoveryCard.anonymous_session_id == session_id,
+            DiscoveryCard.status == "completed",
+        )
+        .order_by(DiscoveryCard.sequence_number)
+    )
+    return [Turn(answer=card.answer or "", insights=list(card.identified_insights or [])) for card in cards]
+
+
+def _profile_note(db: Session, session_id: UUID) -> str:
+    payload = _artifact_payload(_latest_artifact(db, session_id, "profile_note"))
+    note = payload.get("note", "")
+    return note if isinstance(note, str) else ""
+
+
+def _latest_artifact(db: Session, session_id: UUID, kind: str) -> GuidanceArtifact | None:
+    return db.scalar(
+        select(GuidanceArtifact)
+        .where(
+            GuidanceArtifact.anonymous_session_id == session_id,
+            GuidanceArtifact.kind == kind,
+        )
+        .order_by(GuidanceArtifact.created_at.desc())
+    )
+
+
+def _artifact_payload(row: GuidanceArtifact | None) -> dict:
+    if row is None:
+        return {}
+    payload = row.payload
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    return payload if isinstance(payload, dict) else {}
+
+
+def _artifact(session_id: UUID, kind: str, payload: dict) -> GuidanceArtifact:
+    return GuidanceArtifact(id=uuid4(), anonymous_session_id=session_id, kind=kind, payload=payload)
+
+
+def _stored_possibilities(db: Session, session_id: UUID) -> PossibilitiesResponse:
+    payload = _artifact_payload(_latest_artifact(db, session_id, "possibilities"))
+    if not payload:
+        raise HTTPException(status_code=409, detail="Look at what is possible before comparing or planning.")
+    try:
+        return PossibilitiesResponse.model_validate(payload)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail="The saved possibilities could not be read. Generate them again.") from error
+
+
+def _select_possibilities(possibilities: PossibilitiesResponse, ids: list[str]):
+    by_id = {item.id: item for item in possibilities.possibilities}
+    missing = [item_id for item_id in ids if item_id not in by_id]
+    if missing:
+        raise HTTPException(status_code=404, detail="One of those possibilities is no longer in the current set.")
+    return [by_id[item_id] for item_id in ids]
+
+
+def _validate_artifact(db: Session, session_id: UUID, kind: str, model: type):
+    payload = _artifact_payload(_latest_artifact(db, session_id, kind))
+    if not payload:
+        return None
+    try:
+        return model.model_validate(payload)
+    except ValueError:
+        return None
 
 
 def _message_response(

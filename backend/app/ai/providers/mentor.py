@@ -4,6 +4,8 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
+from app.ai.constitution import constitution_prompt
+
 
 class MentorReply(BaseModel):
     assistant_message: str = Field(min_length=1, max_length=1200)
@@ -22,23 +24,24 @@ class MentorProviderError(Exception):
     pass
 
 
-MENTOR_SYSTEM_PROMPT = """You are the What Next? AI Mentor. Be empathetic, curious, constructive, and practical.
-Help the person discover realistic next steps; do not make destiny claims, diagnose them, or invent facts or statistics.
-Distinguish what the person explicitly said from hypotheses. Encourage reversible experiments before major decisions.
-Keep the conversation natural rather than following a rigid questionnaire. Use earlier answers to ask one useful, specific follow-up at a time.
-Do not ask for highly sensitive information. Keep the acknowledgement concise and ask exactly one clear question.
-Return a JSON object with: assistant_message (brief acknowledgement), conversation_stage (short identifier),
-next_question (one concise question), identified_insights (facts or careful hypotheses grounded in the conversation),
-missing_information (useful areas still unknown), and ready_for_recommendations (boolean).
-If a detail is uncertain, do not state it as fact."""
+MENTOR_SYSTEM_PROMPT = constitution_prompt()
 
 
-def generate_mentor_reply(history: list[dict[str, str]], is_initial: bool = False) -> MentorReply:
-    api_key = os.getenv("OPENAI_API_KEY")
+def generate_mentor_reply(
+    history: list[dict[str, str]],
+    is_initial: bool = False,
+    guidance_note: str | None = None,
+) -> MentorReply:
+    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
     if not api_key:
-        raise MentorNotConfiguredError("OPENAI_API_KEY is required for AI Mentor conversations.")
+        raise MentorNotConfiguredError(
+            "No hosted model is configured. The on-device mentor can continue this conversation."
+        )
 
-    messages = [{"role": "system", "content": MENTOR_SYSTEM_PROMPT}, *history]
+    system_prompt = MENTOR_SYSTEM_PROMPT
+    if guidance_note:
+        system_prompt = f"{system_prompt}\n\nTurn guidance:\n{guidance_note}"
+    messages = [{"role": "system", "content": system_prompt}, *history]
     if is_initial:
         messages.append({
             "role": "user",

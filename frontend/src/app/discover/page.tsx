@@ -1,28 +1,26 @@
 "use client";
 
+import Link from "next/link";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import { CommitStrategy, useScribe } from "@elevenlabs/react";
+import { GuidancePanel } from "@/components/discovery/guidance-panel";
+import { RelevanceChip } from "@/components/discovery/relevance-chip";
+import { SpeakButton } from "@/components/discovery/speak-button";
+import { useVoiceSession } from "@/components/discovery/use-voice-session";
 import { BrandLogo } from "@/components/ui/brand-logo";
 import {
+  fetchMentorMode,
   getDiscoverySession,
   sendDiscoveryMessage,
   startDiscovery,
 } from "@/lib/api";
+import { speakMessage } from "@/lib/speech";
 import type { DiscoveryCard, DiscoverySession } from "@/types/discovery";
 
-type RecordingState =
-  | "idle"
-  | "requesting"
-  | "recording"
-  | "processing"
-  | "ready"
-  | "failed"
-  | "cancelled";
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 const WAVE_BARS = Array.from({ length: 22 }, (_, index) => index);
 const SESSION_STORAGE_KEY = "whatnext-discovery-session";
+const SPEAK_KEY = "whatnext-speak-replies";
+const HANDS_FREE_KEY = "whatnext-hands-free";
 
 type LoadedSession = {
   session: DiscoverySession;
@@ -48,58 +46,40 @@ export default function DiscoverPage() {
   const [selectedCard, setSelectedCard] = useState<DiscoveryCard | null>(null);
   const [exitDirection, setExitDirection] = useState<"left" | "right" | "up">("left");
   const [draft, setDraft] = useState("");
-  const [recordingState, setRecordingState] = useState<RecordingState>("idle");
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
-  const [waveLevel, setWaveLevel] = useState(0);
-  const [voiceError, setVoiceError] = useState("");
-  const [canRetryTranscription, setCanRetryTranscription] = useState(false);
-
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
-  const audioBlobRef = useRef<Blob | null>(null);
-  const cancelRecordingRef = useRef(false);
-  const transcriptionAbortRef = useRef<AbortController | null>(null);
-  const previousDraftRef = useRef("");
-  const liveCommittedTextRef = useRef("");
-  const livePartialTextRef = useRef("");
+  const [speakReplies, setSpeakReplies] = useState(false);
+  const [handsFree, setHandsFree] = useState(false);
+  const [mentorMode, setMentorMode] = useState<"local" | "openai" | "">("");
   const submissionLockRef = useRef(false);
   const archiveTimerRef = useRef<number | null>(null);
   const loadPromiseRef = useRef<Promise<LoadedSession> | null>(null);
+  const handsFreeSubmitRef = useRef<(text: string) => void>(() => {});
+  const continueListeningRef = useRef(false);
+  const speakRepliesRef = useRef(false);
+  const handsFreeRef = useRef(false);
 
-  const scribe = useScribe({
-    modelId: "scribe_v3_live",
-    commitStrategy: CommitStrategy.VAD,
-    vadSilenceThresholdSecs: 1.5,
-    vadThreshold: 0.4,
-    minSpeechDurationMs: 100,
-    minSilenceDurationMs: 100,
-    onPartialTranscript: ({ text }) => {
-      livePartialTextRef.current = text;
-      setWaveLevel((current) => Math.max(current, 0.45));
-      setDraft([previousDraftRef.current, liveCommittedTextRef.current, text]
-        .map((part) => part.trim())
-        .filter(Boolean)
-        .join(" "));
-    },
-    onCommittedTranscript: ({ text }) => {
-      liveCommittedTextRef.current = [liveCommittedTextRef.current, text]
-        .map((part) => part.trim())
-        .filter(Boolean)
-        .join(" ");
-      livePartialTextRef.current = "";
-      setWaveLevel(0.12);
-      setDraft([previousDraftRef.current, liveCommittedTextRef.current]
-        .map((part) => part.trim())
-        .filter(Boolean)
-        .join(" "));
-    },
-    onError: (error) => {
-      const message = error instanceof Error ? error.message : "Live transcription stopped unexpectedly.";
-      setVoiceError(message);
-      setRecordingState("failed");
-    },
+  const voice = useVoiceSession({
+    draft,
+    setDraft,
+    disabled: submitting || archiving || loadingSession,
+    handsFree,
+    onHandsFreeUtterance: (text) => handsFreeSubmitRef.current(text),
   });
+  const {
+    recordingState,
+    recordingSeconds,
+    waveLevel,
+    voiceError,
+    canRetryTranscription,
+    interim,
+    modeLabel,
+    listening,
+    startRecording,
+    stopRecording,
+    cancelVoiceInput,
+    discardRecording,
+    retryTranscription,
+    resetVoice,
+  } = voice;
 
   useEffect(() => {
     let cancelled = false;
@@ -155,275 +135,60 @@ export default function DiscoverPage() {
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [archiveOpen]);
 
+  const preferencesReadyRef = useRef(false);
+  const startRecordingRef = useRef(startRecording);
+
   useEffect(() => {
-    if (recordingState !== "recording") return;
-    const timer = window.setInterval(() => setRecordingSeconds((seconds) => seconds + 1), 1000);
-    const AudioContextConstructor = window.AudioContext;
-    if (!AudioContextConstructor || !streamRef.current) {
-      return () => window.clearInterval(timer);
-    }
+    startRecordingRef.current = startRecording;
+  }, [startRecording]);
 
-    const context = new AudioContextConstructor();
-    void context.resume();
-    const analyser = context.createAnalyser();
-    analyser.fftSize = 128;
-    const source = context.createMediaStreamSource(streamRef.current);
-    source.connect(analyser);
-    const samples = new Uint8Array(analyser.fftSize);
-    let frame = 0;
-    const updateLevel = () => {
-      analyser.getByteTimeDomainData(samples);
-      let sum = 0;
-      for (const sample of samples) {
-        const normalized = (sample - 128) / 128;
-        sum += normalized * normalized;
-      }
-      setWaveLevel(Math.min(1, Math.sqrt(sum / samples.length) * 4));
-      frame = window.requestAnimationFrame(updateLevel);
-    };
-    updateLevel();
+  useEffect(() => {
+    speakRepliesRef.current = speakReplies;
+    handsFreeRef.current = handsFree;
+    if (!preferencesReadyRef.current) return;
+    localStorage.setItem(SPEAK_KEY, String(speakReplies));
+    localStorage.setItem(HANDS_FREE_KEY, String(handsFree));
+  }, [speakReplies, handsFree]);
 
-    return () => {
-      window.clearInterval(timer);
-      window.cancelAnimationFrame(frame);
-      source.disconnect();
-      void context.close();
-    };
-  }, [recordingState]);
-
-  useEffect(() => () => {
-    transcriptionAbortRef.current?.abort();
-    streamRef.current?.getTracks().forEach((track) => track.stop());
+  useEffect(() => {
+    const speak = localStorage.getItem(SPEAK_KEY) === "true";
+    const hands = localStorage.getItem(HANDS_FREE_KEY) === "true";
+    const frame = window.requestAnimationFrame(() => {
+      preferencesReadyRef.current = true;
+      if (speak) setSpeakReplies(true);
+      if (hands) setHandsFree(true);
+    });
+    void fetchMentorMode().then((mode) => setMentorMode(mode.mentor)).catch(() => setMentorMode(""));
+    return () => window.cancelAnimationFrame(frame);
   }, []);
 
-  function stopStream() {
-    streamRef.current?.getTracks().forEach((track) => track.stop());
-    streamRef.current = null;
-  }
+  const voiceBusy = ["requesting", "recording", "processing"].includes(recordingState);
+  const busy = voiceBusy || submitting || archiving || loadingSession;
 
-  async function transcribe(blob: Blob) {
-    setRecordingState("processing");
-    setVoiceError("");
-    const controller = new AbortController();
-    transcriptionAbortRef.current = controller;
-    try {
-      const formData = new FormData();
-      const extension = blob.type.includes("mp4") ? "m4a" : "webm";
-      formData.append("audio", blob, `response.${extension}`);
-      const response = await fetch(`${API_URL}/api/v1/speech/transcribe`, {
-        method: "POST",
-        body: formData,
-        signal: controller.signal,
-      });
-      const result = await response.json();
-      if (!response.ok) {
-        throw new Error(result.detail || "We couldn't transcribe that recording.");
-      }
-      setDraft(result.text);
-      audioBlobRef.current = null;
-      setCanRetryTranscription(false);
-      setRecordingState("ready");
-    } catch (error) {
-      if (controller.signal.aborted) return;
-      setVoiceError(error instanceof Error ? error.message : "We couldn't transcribe that recording.");
-      setRecordingState("failed");
-    } finally {
-      if (transcriptionAbortRef.current === controller) {
-        transcriptionAbortRef.current = null;
-      }
-    }
-  }
+  const promptId = discovery?.active_card?.question_id ?? "";
+  const promptText = discovery?.active_card
+    ? [discovery.active_card.lead_in, discovery.active_card.question].filter(Boolean).join(". ")
+    : "";
 
-  async function startBatchRecording() {
-    if (busy) return;
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-      setVoiceError("Voice recording isn’t supported by this browser. You can type your response instead.");
-      setRecordingState("failed");
+  useEffect(() => {
+    if (!promptId || !promptText) return;
+    const resumeListening = () => {
+      if (continueListeningRef.current && handsFreeRef.current) {
+        continueListeningRef.current = false;
+        void startRecordingRef.current();
+      }
+    };
+    if (!speakReplies) {
+      resumeListening();
       return;
     }
+    speakMessage(`prompt-${promptId}`, promptText, resumeListening);
+  }, [promptId, promptText, speakReplies]);
 
-    cancelRecordingRef.current = false;
-    previousDraftRef.current = draft;
-    setVoiceError("");
-    setRecordingSeconds(0);
-    setRecordingState("requesting");
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (cancelRecordingRef.current) {
-        stream.getTracks().forEach((track) => track.stop());
-        setRecordingState("cancelled");
-        return;
-      }
-
-      streamRef.current = stream;
-      chunksRef.current = [];
-      const recorder = new MediaRecorder(stream);
-      recorderRef.current = recorder;
-      recorder.ondataavailable = (event) => {
-        if (event.data.size > 0) chunksRef.current.push(event.data);
-      };
-      recorder.onerror = () => {
-        stopStream();
-        setVoiceError("Recording stopped unexpectedly. You can try again or type your response.");
-        setRecordingState("failed");
-      };
-      recorder.onstop = () => {
-        stopStream();
-        if (cancelRecordingRef.current) {
-          chunksRef.current = [];
-          audioBlobRef.current = null;
-          setCanRetryTranscription(false);
-          setRecordingState("cancelled");
-          return;
-        }
-        const blob = new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" });
-        chunksRef.current = [];
-        if (!blob.size) {
-          setVoiceError("No audio was captured. Please try recording again.");
-          setRecordingState("failed");
-          return;
-        }
-        audioBlobRef.current = blob;
-        setCanRetryTranscription(true);
-        void transcribe(blob);
-      };
-      recorder.start();
-      setRecordingState("recording");
-    } catch {
-      stopStream();
-      if (cancelRecordingRef.current) {
-        setRecordingState("cancelled");
-        return;
-      }
-      setVoiceError("Microphone access wasn’t granted. You can allow access in your browser settings or type instead.");
-      setRecordingState("failed");
-    }
-  }
-
-  async function startRecording() {
-    if (busy) return;
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setVoiceError("Voice recording isn’t supported by this browser. You can type your response instead.");
-      setRecordingState("failed");
-      return;
-    }
-
-    previousDraftRef.current = draft;
-    liveCommittedTextRef.current = "";
-    livePartialTextRef.current = "";
-    setVoiceError("");
-    setRecordingSeconds(0);
-    setRecordingState("requesting");
-
-    try {
-      const response = await fetch(`${API_URL}/api/v1/speech/realtime-token`, {
-        method: "POST",
-      });
-      const result = await response.json();
-      if (!response.ok) {
-        throw new Error(result.detail || "Live transcription is unavailable.");
-      }
-
-      await scribe.connect({
-        token: result.token,
-        modelId: "scribe_v3_live",
-        commitStrategy: CommitStrategy.VAD,
-        vadSilenceThresholdSecs: 1.5,
-        vadThreshold: 0.4,
-        minSpeechDurationMs: 100,
-        minSilenceDurationMs: 100,
-        microphone: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        previousText: draft.trim().slice(-50),
-      });
-      setRecordingState("recording");
-    } catch (error) {
-      if (resultUnconfigured(error)) {
-        await startBatchRecording();
-        return;
-      }
-      setVoiceError(error instanceof Error ? error.message : "We couldn't start live transcription.");
-      setRecordingState("failed");
-    }
-  }
-
-  function resultUnconfigured(error: unknown) {
-    return error instanceof Error && (
-      error.message.includes("not configured") ||
-      error.message.includes("unavailable")
-    );
-  }
-
-  function stopRecording() {
-    if (scribe.isConnected) {
-      scribe.commit();
-      scribe.disconnect();
-      const transcript = [previousDraftRef.current, liveCommittedTextRef.current, livePartialTextRef.current]
-        .map((part) => part.trim())
-        .filter(Boolean)
-        .join(" ");
-      setDraft(transcript);
-      setRecordingState(transcript.trim() ? "ready" : "idle");
-      setCanRetryTranscription(false);
-      return;
-    }
-    const recorder = recorderRef.current;
-    if (recorder?.state === "recording") recorder.stop();
-  }
-
-  function cancelVoiceInput() {
-    cancelRecordingRef.current = true;
-    if (scribe.isConnected || scribe.status === "connecting") {
-      scribe.disconnect();
-      liveCommittedTextRef.current = "";
-      livePartialTextRef.current = "";
-      setDraft(previousDraftRef.current);
-      setVoiceError("");
-      setRecordingState("cancelled");
-      return;
-    }
-    if (recordingState === "recording" && recorderRef.current?.state === "recording") {
-      recorderRef.current.stop();
-      return;
-    }
-    if (recordingState === "processing") {
-      transcriptionAbortRef.current?.abort();
-      audioBlobRef.current = null;
-      setCanRetryTranscription(false);
-      setDraft(previousDraftRef.current);
-      setRecordingState("cancelled");
-      return;
-    }
-    stopStream();
-    audioBlobRef.current = null;
-    setCanRetryTranscription(false);
-    setDraft(previousDraftRef.current);
-    setRecordingState("cancelled");
-  }
-
-  function discardRecording() {
-    if (scribe.isConnected) scribe.disconnect();
-    liveCommittedTextRef.current = "";
-    livePartialTextRef.current = "";
-    audioBlobRef.current = null;
-    setCanRetryTranscription(false);
-    setDraft(previousDraftRef.current);
-    setVoiceError("");
-    setRecordingState("idle");
-  }
-
-  function retryTranscription() {
-    const blob = audioBlobRef.current;
-    if (blob) void transcribe(blob);
-  }
-
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function submit(event?: FormEvent<HTMLFormElement>, override?: string) {
+    event?.preventDefault();
     const activeCard = discovery?.active_card;
-    const responseText = draft.trim();
+    const responseText = (override ?? draft).trim();
     if (
       !activeCard ||
       !discovery ||
@@ -443,11 +208,8 @@ export default function DiscoverPage() {
         activeCard.question_id,
         responseText,
       );
+      resetVoice();
       setDraft("");
-      setVoiceError("");
-      audioBlobRef.current = null;
-      setCanRetryTranscription(false);
-      setRecordingState("idle");
       setExitDirection(
         result.completed_card.sequence_number % 3 === 1
           ? "left"
@@ -478,7 +240,14 @@ export default function DiscoverPage() {
       submissionLockRef.current = false;
       setSubmitting(false);
     }
-  }
+  };
+
+  useEffect(() => {
+    handsFreeSubmitRef.current = (text: string) => {
+      continueListeningRef.current = true;
+      void submit(undefined, text);
+    };
+  });
 
   function startNewArchive() {
     localStorage.removeItem(SESSION_STORAGE_KEY);
@@ -505,8 +274,6 @@ export default function DiscoverPage() {
     setArchiveOpen(true);
   }
 
-  const voiceBusy = ["requesting", "recording", "processing"].includes(recordingState);
-  const busy = voiceBusy || submitting || archiving || loadingSession;
   const showVoiceStatus = recordingState !== "idle";
   const activeCard = discovery?.active_card ?? null;
   const displayedCard = archivingCard ?? activeCard;
@@ -516,7 +283,12 @@ export default function DiscoverPage() {
     <main className="discovery-page">
       <nav className="discovery-nav">
         <BrandLogo />
-        <span className="discovery-nav-label">A private space to explore what comes next</span>
+        <span className="discovery-nav-label">
+          A private space to explore what comes next
+          {mentorMode === "local" ? " · On-device mentor" : mentorMode === "openai" ? " · Live model" : ""}
+        </span>
+        <div className="discovery-nav-actions">
+          <Link href="/dashboard" className="discovery-workspace-link">Workspace</Link>
         <button
           type="button"
           className="archive-mobile-trigger"
@@ -527,6 +299,7 @@ export default function DiscoverPage() {
           <ArchiveIcon />
           <span>{completedCards.length}</span>
         </button>
+        </div>
       </nav>
 
       {loadingSession && (
@@ -579,6 +352,14 @@ export default function DiscoverPage() {
                     <span className="reflection-sequence">REFLECTION {String(displayedCard?.sequence_number ?? activeCard.sequence_number).padStart(2, "0")}</span>
                     <span className="mentor-signature"><span>WN</span> AI MENTOR</span>
                   </div>
+                  <div className="prompt-audio">
+                    <SpeakButton
+                      id={`prompt-${displayedCard?.question_id ?? activeCard.question_id}`}
+                      text={[displayedCard?.lead_in, displayedCard?.question ?? activeCard.question].filter(Boolean).join(". ")}
+                      label="Play the mentor prompt"
+                    />
+                  </div>
+                  <RelevanceChip category={displayedCard?.relevance_category ?? null} reason={displayedCard?.relevance_reason ?? null} />
                   <div className="reflection-mentor-mark" aria-hidden="true">WN</div>
                   {displayedCard?.lead_in && <p className="reflection-lead-in">{displayedCard.lead_in}</p>}
                   <h2
@@ -626,14 +407,39 @@ export default function DiscoverPage() {
                           <span>Enter to save · Shift + Enter for a new line</span>
                           <button
                             type="button"
-                            onClick={() => void startRecording()}
-                            disabled={busy}
-                            aria-label={recordingState === "ready" ? "Record another response" : "Record a spoken response"}
-                            title="Record a spoken response"
+                            className={listening ? "mic-live" : ""}
+                            aria-pressed={listening}
+                            onClick={() => {
+                              if (listening) stopRecording();
+                              else void startRecording();
+                            }}
+                            disabled={recordingState === "requesting" || recordingState === "processing" || submitting || archiving || loadingSession}
+                            aria-label={listening ? "Stop listening" : "Speak your response"}
+                            title={listening ? "Stop listening" : "Speak your response"}
                           >
                             <MicrophoneIcon />
                           </button>
                         </div>
+                      </div>
+                      <div className="voice-toggle-row">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={speakReplies}
+                          className={speakReplies ? "voice-toggle is-on" : "voice-toggle"}
+                          onClick={() => setSpeakReplies((value) => !value)}
+                        >
+                          Speak replies
+                        </button>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={handsFree}
+                          className={handsFree ? "voice-toggle is-on" : "voice-toggle"}
+                          onClick={() => setHandsFree((value) => !value)}
+                        >
+                          Hands-free
+                        </button>
                       </div>
 
                       {showVoiceStatus && (
@@ -643,10 +449,10 @@ export default function DiscoverPage() {
                             <div>
                               <p>
                                 {recordingState === "requesting" && "Waiting for microphone permission…"}
-                                {recordingState === "recording" && `Listening · ${formatTime(recordingSeconds)}`}
+                                {recordingState === "recording" && `Listening · ${formatTime(recordingSeconds)} · ${modeLabel}`}
                                 {recordingState === "processing" && "Transcribing your recording…"}
                                 {recordingState === "ready" && "Transcript ready — review it above."}
-                                {recordingState === "failed" && "We couldn’t transcribe that recording."}
+                                {recordingState === "failed" && (voiceError || "Voice input didn’t work. You can keep typing.")}
                                 {recordingState === "cancelled" && "Recording cancelled."}
                               </p>
                               {recordingState === "recording" && (
@@ -661,7 +467,7 @@ export default function DiscoverPage() {
                                   ))}
                                 </div>
                               )}
-                              {recordingState === "failed" && voiceError && <small>{voiceError}</small>}
+                              {interim && recordingState !== "failed" && <small>Hearing: {interim}</small>}
                             </div>
                           </div>
                           <div className="reflection-voice-actions">
@@ -692,7 +498,13 @@ export default function DiscoverPage() {
                       </div>
                     </form>
                   )}
-                  <p className="reflection-privacy">Your reflections are saved to this private session and sent to OpenAI for follow-up questions. Voice recordings are discarded after transcription.</p>
+                  <p className="reflection-privacy">
+                    Reflections stay with this anonymous session for 7 days.
+                    {mentorMode === "openai"
+                      ? " Follow-up wording can use the hosted model configured on the server."
+                      : " This session uses the on-device mentor, so no model key is required."}
+                    {" "}Browser speech stays in the browser. A fallback recording is uploaded only if the browser cannot listen, and it is not kept.
+                  </p>
                 </div>
               </div>
             </section>
@@ -737,7 +549,20 @@ export default function DiscoverPage() {
             </aside>
           </div>
 
-          <p className="discovery-footnote">A gentle conversation, at your pace. Your anonymous archive is available for 7 days.</p>
+          {sessionToken && (
+            <GuidancePanel
+              sessionId={discovery.session_id}
+              sessionToken={sessionToken}
+              completedCount={completedCards.length}
+              ready={completedCards.some((card) => card.ready_for_recommendations) || activeCard.ready_for_recommendations}
+            />
+          )}
+
+          <p className="discovery-footnote">
+            A gentle conversation, at your pace. You can type or talk. Your anonymous archive is available for 7 days.
+            {" "}
+            <button type="button" className="discovery-text-button" onClick={startNewArchive}>Start a new archive</button>
+          </p>
         </div>
       )}
 
@@ -775,9 +600,18 @@ export default function DiscoverPage() {
                 {selectedCard && (
                   <article className="archive-detail-card">
                     <p className="discovery-eyebrow">Reflection {String(selectedCard.sequence_number).padStart(2, "0")}</p>
-                    <h3 className="mentor-handwriting">{selectedCard.question}</h3>
+                    <RelevanceChip category={selectedCard.relevance_category} reason={selectedCard.relevance_reason} />
+                    <div className="archive-detail-tools">
+                      <h3 className="mentor-handwriting">{selectedCard.question}</h3>
+                      <SpeakButton
+                        id={`archive-${selectedCard.id}`}
+                        text={[selectedCard.question, selectedCard.mentor_response].filter(Boolean).join(". ")}
+                        label="Play this reflection"
+                      />
+                    </div>
                     <span className="reflection-lime-rule" aria-hidden="true" />
                     <p className="archive-detail-answer">{selectedCard.answer}</p>
+                    {selectedCard.mentor_response && <p className="reflection-response-note">{selectedCard.mentor_response}</p>}
                     {selectedCard.completed_at && (
                       <time dateTime={selectedCard.completed_at}>
                         {new Intl.DateTimeFormat(undefined, { dateStyle: "long", timeStyle: "short" }).format(new Date(selectedCard.completed_at))}

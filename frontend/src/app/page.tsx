@@ -471,6 +471,7 @@ export default function Home() {
             <a className="nav-link" href="#how">How it works</a>
             <a className="nav-link" href="#possibilities">Explore possibilities</a>
             <a className="nav-link" href="#philosophy">About</a>
+            <Link className="nav-link" href="/dashboard">Workspace</Link>
           </div>
           <Link href="/discover" className="hidden rounded-full bg-[#7250B5] px-5 py-3 text-sm font-extrabold text-white shadow-[0_8px_24px_rgba(114,80,181,.18)] transition hover:-translate-y-0.5 hover:bg-[#292333] md:inline-flex">
             Start discovering
@@ -491,7 +492,9 @@ export default function Home() {
             <div className="flex flex-col gap-5 text-base font-bold">
               <a href="#how" onClick={() => setMenuOpen(false)}>How it works</a>
               <a href="#possibilities" onClick={() => setMenuOpen(false)}>Explore possibilities</a>
+              <a href="#pillars" onClick={() => setMenuOpen(false)}>Three questions</a>
               <a href="#philosophy" onClick={() => setMenuOpen(false)}>About</a>
+              <Link href="/dashboard" onClick={() => setMenuOpen(false)}>Workspace</Link>
               <Link href="/discover" className="mt-1 rounded-full bg-[#7250B5] px-5 py-3.5 text-center text-white">Start discovering</Link>
             </div>
           </div>
@@ -509,7 +512,7 @@ export default function Home() {
               You just need to discover what could come next.
             </p>
             <p className="mt-4 max-w-[560px] leading-7 text-[#625A68]">
-              Understand yourself, explore possibilities, and find a direction worth pursuing — with a thoughtful AI mentor by your side.
+              Understand yourself, explore possibilities, and find a direction worth pursuing — with a thoughtful AI mentor by your side. Type, or speak and hear the reply.
             </p>
             <div className="mt-8 flex flex-col items-start gap-4 sm:flex-row sm:items-center">
               <Link href="/discover" className="button-primary">
@@ -541,6 +544,22 @@ export default function Home() {
               <circle cx="160" cy="16" r="7" fill="#7250B5" />
             </svg>
           </div>
+        </div>
+      </section>
+
+      <section id="pillars" className="px-5 pb-8 pt-4 lg:px-8">
+        <div className="mx-auto grid max-w-[1240px] gap-4 md:grid-cols-3">
+          {[
+            ["01", "What is possible?", "Careers, study, entrepreneurship, and personal development you may not have named yet. They are possibilities to investigate, not promises."],
+            ["02", "What makes sense for me?", "Compare entry effort, skills, time, money, and risk against the life you actually have. Staying where you are can still be the right answer."],
+            ["03", "What comes next?", "Leave with a small pathway: a skill, a project, a source you can recheck, and a first step that fits this week."],
+          ].map(([number, title, text]) => (
+            <article key={number} className="rounded-[28px] border border-[#292333]/10 bg-white p-6">
+              <p className="text-xs font-extrabold tracking-[0.16em] text-[#7250B5]">{number}</p>
+              <h2 className="mt-4 text-2xl font-extrabold">{title}</h2>
+              <p className="mt-3 text-sm leading-6 text-[#625A68]">{text}</p>
+            </article>
+          ))}
         </div>
       </section>
 
@@ -685,7 +704,7 @@ export default function Home() {
           <div>
             <p className="text-xs font-extrabold uppercase tracking-[0.2em] text-[#E9DFF7]">Introducing the mentor</p>
             <h2 className="display mt-5 text-[44px] leading-[1.03] lg:text-[60px]">Not another quiz. A conversation that helps you think.</h2>
-            <p className="mt-6 max-w-[440px] leading-7 text-[#625A68]">
+            <p className="mt-6 max-w-[440px] leading-7 text-[#E4DCF2]">
               It asks thoughtful questions, identifies patterns, challenges assumptions, and helps you examine possibilities you may not have considered.
             </p>
           </div>

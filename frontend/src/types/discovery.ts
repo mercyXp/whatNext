@@ -10,6 +10,8 @@ export type DiscoveryCard = {
   identified_insights: string[];
   missing_information: string[];
   ready_for_recommendations: boolean;
+  relevance_category: "A" | "B" | "C" | "safety" | null;
+  relevance_reason: string | null;
   status: "active" | "completed";
   created_at: string;
   completed_at: string | null;
