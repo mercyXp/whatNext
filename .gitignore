@@ -39,6 +39,11 @@ yarn-error.log*
 .env*
 !**/.env.example
 
+# local databases
+*.db
+*.sqlite
+*.sqlite3
+
 # vercel
 .vercel
 

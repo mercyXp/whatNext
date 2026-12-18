@@ -1,9 +1,26 @@
-# Voice input
+# Voice input and spoken replies
 
-The discovery composer streams live audio to ElevenLabs Scribe v3 Live when `ELEVENLABS_API_KEY` is configured. Partial and committed transcripts appear in the composer while the user speaks. The backend issues a short-lived, single-use realtime token and never exposes the ElevenLabs API key to the browser.
+People who prefer not to type can speak to What Next? and hear the mentor.
 
-Set `ELEVENLABS_API_KEY` in the backend environment to enable live transcription. The backend exposes `POST /api/v1/speech/realtime-token` for the token.
+## Preferred path
 
-When ElevenLabs is unavailable or not configured, the composer falls back to browser `MediaRecorder` audio. That audio is held in memory only, uploaded to `POST /api/v1/speech/transcribe`, and released after transcription. The batch adapter uses OpenAI: configure `OPENAI_API_KEY` and optionally set `OPENAI_TRANSCRIPTION_MODEL` (defaults to `gpt-4o-mini-transcribe`).
+The composer uses the browser Web Speech API when `SpeechRecognition` or `webkitSpeechRecognition` exists (Chrome and Edge). Interim transcripts appear in the response field while listening, with a visible listening state. `speechSynthesis` speaks mentor prompts. Markdown is stripped before it is spoken, so asterisks, headings, and raw URLs are not read aloud.
 
-The frontend uses `NEXT_PUBLIC_API_URL` for the backend origin and defaults to `http://localhost:8000`. If no provider key is configured, the endpoint responds with a clear configuration error and the user can continue typing.
+Two optional controls sit with the microphone:
+
+- **Speak replies** speaks each new mentor prompt.
+- **Hands-free** submits after a short pause and listens again after the reply. Headphones reduce the chance of the microphone hearing the speaker.
+
+Use the per-message **Play / Stop** control to hear one prompt, archive note, possibility, or pathway without turning speak-replies on.
+
+Browser speech audio is not uploaded to the What Next server. The browser's own speech service may still process it. That service is not under this app's control.
+
+## Fallbacks
+
+If the browser cannot listen, the composer requests `POST /api/v1/speech/realtime-token`. When `ELEVENLABS_API_KEY` is set, the backend returns a short-lived single-use token and the browser streams audio to ElevenLabs Scribe. The API key stays on the server.
+
+If that is not configured, the composer records with `MediaRecorder`, uploads the clip to `POST /api/v1/speech/transcribe`, and drops it after transcription. Batch transcription uses OpenAI when `OPENAI_API_KEY` is set (`OPENAI_TRANSCRIPTION_MODEL`, default `gpt-4o-mini-transcribe`).
+
+If none of these are available, the composer says so and the person keeps typing.
+
+`NEXT_PUBLIC_API_URL` is the backend origin and defaults to `http://localhost:8000`.
